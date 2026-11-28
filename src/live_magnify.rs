@@ -1,8 +1,10 @@
-//! Live motion magnification of every camera frame, not only the live
+//! Live motion and colour magnification of every camera frame, not only the live
 //! view's 25 per second: the engine's tap hands a copy of each frame to a
 //! worker thread, which queues it on the window's GPU (`gpu_magnify::Live`).
 //! The live view copies the latest magnified picture into its texture.
-//! Lagging frames are skipped by the tap; the recording never waits.
+//! Lagging frames are skipped by the tap; the recording never waits. When
+//! the GPU cannot keep up (frames skipped), the magnifier takes every
+//! k-th frame instead, regularly, so that the temporal filters stay right.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -14,12 +16,11 @@ use eframe::egui_wgpu::wgpu;
 
 use crate::engine::Tap;
 use crate::frame::{BufferPool, Frame};
-use crate::gpu_magnify::Live;
+use crate::gpu_magnify::{Live, Method};
 use crate::gpu_view::{Gpu, Kind, Picture, Source};
-use crate::magnify::Band;
 
-/// Largest side of the magnified picture (reduced by whole steps).
-const MAX_SIDE: u32 = 1024;
+/// Largest side of a magnified panel (reduced by whole steps beyond).
+const MAX_SIDE: u32 = 2048;
 /// Frames on their way to the worker before the tap skips.
 const DEPTH: usize = 4;
 /// GPU submissions in flight before the worker waits.
@@ -28,10 +29,38 @@ const IN_FLIGHT: usize = 2;
 /// What to magnify.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Want {
-    pub phase: bool,
-    pub lo: f64,
-    pub hi: f64,
-    pub alpha: f32,
+    /// One panel per band.
+    pub methods: Vec<Method>,
+    /// The frame itself as the first panel.
+    pub original: bool,
+    /// × every band's own factor.
+    pub gain: f32,
+    /// Reduction: 1 full size (Bayer demosaicked), 2 half, 4 quarter.
+    pub scale: u32,
+}
+
+impl Want {
+    /// The highest band edge.
+    fn top(&self) -> f64 {
+        self.methods
+            .iter()
+            .flat_map(|m| match m {
+                Method::Phase(b) | Method::Linear(b) => b.iter().map(|b| b.hi).collect::<Vec<_>>(),
+                Method::Colour(b) => vec![b.hi],
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// The lowest band edge (how long the filters settle).
+    fn bottom(&self) -> f64 {
+        self.methods
+            .iter()
+            .flat_map(|m| match m {
+                Method::Phase(b) | Method::Linear(b) => b.iter().map(|b| b.lo).collect::<Vec<_>>(),
+                Method::Colour(b) => vec![b.lo],
+            })
+            .fold(f64::MAX, f64::min)
+    }
 }
 
 #[derive(Default)]
@@ -47,6 +76,8 @@ struct State {
     produced: u64,
     /// Skipped-frame count when the magnifier was built.
     skipped_at: u64,
+    /// Every how many frames is magnified (1: all).
+    every: u64,
     pending: VecDeque<wgpu::SubmissionIndex>,
     status: String,
 }
@@ -86,10 +117,10 @@ impl Magnifier {
     pub fn set(&self, want: Option<Want>) {
         let mut st = self.state.lock().unwrap();
         if st.want != want {
-            // A new band: start over (a new factor alone keeps the filters).
-            let same_band = matches!((&st.want, &want), (Some(a), Some(b)) if (a.phase, a.lo, a.hi) == (b.phase, b.lo, b.hi));
-            if !same_band {
-                st.live = None;
+            // Other bands: start over (a new factor alone keeps the filters).
+            let same = matches!((&st.want, &want), (Some(a), Some(b)) if (&a.methods, a.original, a.scale) == (&b.methods, b.original, b.scale));
+            if !same {
+                (st.live, st.every) = (None, 1);
                 st.status.clear();
             }
             st.want = want;
@@ -111,6 +142,12 @@ impl Magnifier {
 
     pub fn status(&self) -> String {
         self.state.lock().unwrap().status.clone()
+    }
+
+    /// Panels of the picture shown (0: none yet).
+    pub fn panels(&self) -> usize {
+        let st = self.state.lock().unwrap();
+        st.live.as_ref().filter(|_| st.want.is_some() && st.produced > 0).map_or(0, |l| l.3.panels)
     }
 }
 
@@ -135,38 +172,57 @@ impl State {
             self.status = "Nagyítás: a kamera ütemének mérése…".into();
             return None;
         }
-        let fps = 1.0 / self.dt;
-        if want.hi >= fps / 2.0 {
+        if want.methods.is_empty() {
+            return None;
+        }
+        self.every = self.every.max(1);
+        if f.id % self.every != 0 {
+            return None;
+        }
+        let fps = 1.0 / self.dt / self.every as f64;
+        if want.top() >= fps / 2.0 {
             self.live = None;
-            self.status = format!("A {}–{} Hz-es sáv ehhez a kamerához ({fps:.1} kép/s) túl gyors: a felső határnak a képfrekvencia fele alatt kell lennie.", want.lo, want.hi);
+            self.status = if self.every > 1 {
+                format!("A GPU csak minden {}. képet győzi ({fps:.1} kép/s), ehhez a {} Hz-es sávhatár túl magas. Kisebb felbontás vagy kevesebb sáv kell.", self.every, want.top())
+            } else {
+                format!("A {} Hz-es sávhatár ehhez a kamerához ({fps:.1} kép/s) túl magas: a képfrekvencia fele alatt kell lennie.", want.top())
+            };
             return None;
         }
         let src = Source::from_frame(f)?;
         let bayer = src.kind == Kind::Bayer;
-        let mut step = if bayer { 2 } else { 1 };
+        let mut step = want.scale.clamp(1, 8);
+        if bayer && step > 1 {
+            step = step.next_multiple_of(2);
+        }
         while src.width.max(src.height) / step > MAX_SIDE && step < 8 {
             step += if bayer { 2 } else { 1 };
         }
-        let key = format!("{}x{}|{:?}|{}|{step}", src.width, src.height, src.kind, src.wide);
+        let key = format!("{}x{}|{:?}|{}|{step}|{}", src.width, src.height, src.kind, src.wide, self.every);
         if !self.live.as_ref().is_some_and(|(k, r, _, _)| *k == key && (fps / r - 1.0).abs() < 0.1) {
-            let band = Band { lo: want.lo, hi: want.hi, alpha: want.alpha };
-            self.live = Some((key, fps, Instant::now(), Live::new(gpu.clone(), &src, step, want.phase, band, fps)));
+            self.live = Some((key, fps, Instant::now(), Live::new(gpu.clone(), &src, step, &want.methods, want.original, fps)));
             (self.produced, self.skipped_at) = (0, skipped);
             self.pending.clear();
         }
         let (_, rate, since, live) = self.live.as_mut()?;
-        live.set_alpha(want.alpha);
+        live.set_gain(want.gain);
         self.pending.push_back(live.process(&src));
         self.produced += 1;
-        let (w, h) = live.size;
+        let ((w, h), panels, rate) = (live.panel_size, live.panels, *rate);
         let secs = since.elapsed().as_secs_f64();
-        let settle = (3.0 / want.lo).round();
+        let settle = (3.0 / want.bottom()).round();
         let lost = skipped - self.skipped_at;
         self.status = format!(
-            "Nagyítás: {w}×{h} képpont, {rate:.1} kép/s (a kamera minden képe){}{}",
-            if lost > 0 { format!(", {lost} kép kimaradt (a GPU nem győzte)") } else { String::new() },
+            "Nagyítás: {panels} panel, {w}×{h} képpont, {rate:.1} kép/s ({}){}{}",
+            if self.every > 1 { format!("a kamera minden {}. képe, többet a GPU nem győz", self.every) } else { "a kamera minden képe".into() },
+            if lost > 0 { format!(", {lost} kép kimaradt") } else { String::new() },
             if secs < settle { format!(", a szűrők beállnak ({secs:.0} / {settle:.0} s)") } else { String::new() }
         );
+        // The GPU does not keep up: every k-th frame, regularly.
+        if secs > 2.0 && lost * 100 > self.produced * self.every && self.every < 16 {
+            self.every += 1;
+            self.live = None;
+        }
         if self.pending.len() > IN_FLIGHT { self.pending.pop_front() } else { None }
     }
 }

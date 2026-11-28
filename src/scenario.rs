@@ -110,16 +110,31 @@ pub struct View {
     pub saturation: f32,
     #[serde(default)]
     pub vibrance: f32,
-    /// Live motion magnification of one band (`ui::LIVE_MAGNIFY` id; empty:
-    /// off) and its factor (0: the method's default). Live view only.
+    /// Live motion and colour magnification (`ui::LIVE_MAGNIFY` ids, one
+    /// panel each; empty: off), live view only.
     #[serde(default)]
-    pub magnify: String,
-    #[serde(default)]
-    pub magnify_alpha: f32,
+    pub live_magnify: Vec<String>,
+    /// × every band's own magnification factor.
+    #[serde(default = "one")]
+    pub live_gain: f32,
+    /// The frame itself as the first panel.
+    #[serde(default = "yes")]
+    pub live_original: bool,
+    /// Reduction: 1 full size, 2 half, 4 quarter.
+    #[serde(default = "two")]
+    pub live_scale: u32,
 }
 
 fn one() -> f32 {
     1.0
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn two() -> u32 {
+    2
 }
 
 fn default_auto_rate() -> f32 {
@@ -148,8 +163,10 @@ impl Default for View {
             highlights: 0.0,
             saturation: 1.0,
             vibrance: 0.0,
-            magnify: String::new(),
-            magnify_alpha: 0.0,
+            live_magnify: Vec::new(),
+            live_gain: 1.0,
+            live_original: true,
+            live_scale: 2,
         }
     }
 }

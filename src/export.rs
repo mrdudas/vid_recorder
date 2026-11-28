@@ -464,11 +464,12 @@ pub fn run(args: &[String]) -> Result<bool, String> {
         {
             // The GPU magnifies if there is one (and `cpu` is not asked for).
             let gpu = if o.cpu { None } else { crate::gpu_view::Gpu::headless().map_err(|e| eprintln!("GPU: {e}, processor instead")).ok() };
-            // Colour, phase / tremor / linear only: the whole frame on the GPU.
+            // Colour recording, phase / tremor / linear / colour only: the whole
+            // frame on the GPU.
             let names: Vec<&str> = methods.split(',').map(str::trim).collect();
             if let Some(g) = &gpu
                 && colour
-                && names.iter().all(|m| matches!(*m, "phase" | "tremor" | "linear"))
+                && names.iter().all(|m| matches!(*m, "phase" | "tremor" | "linear" | "colour"))
             {
                 let gm = names
                     .iter()
@@ -476,6 +477,7 @@ pub fn run(args: &[String]) -> Result<bool, String> {
                         Ok(match build_method(m, &o, fps, colour, None)? {
                             Method::Phase(p) => crate::gpu_magnify::Method::Phase(p.bands.clone()),
                             Method::Linear(l) => crate::gpu_magnify::Method::Linear(l.bands.clone()),
+                            Method::Colour(c) => crate::gpu_magnify::Method::Colour(c.band),
                             _ => unreachable!(),
                         })
                     })
@@ -612,10 +614,8 @@ fn gpu_export(
     (w, h): (usize, usize),
 ) -> Result<bool, String> {
     eprintln!("magnification on the GPU (whole frame)");
-    let bands: usize = methods.iter().map(|m| match m {
-        crate::gpu_magnify::Method::Phase(b) | crate::gpu_magnify::Method::Linear(b) => b.len(),
-    }).sum();
-    let cols = ((1 + bands) as f64).sqrt().ceil() as usize;
+    let bands: usize = methods.iter().map(crate::gpu_magnify::Method::panels).sum();
+    let cols = crate::gpu_magnify::grid_cols(1 + bands);
     let mut ex = crate::gpu_magnify::Export::new(gpu, methods, fps, w, h, cols);
     let (gw, gh) = ex.grid_size();
     let warm = o.start.min(WARM_UP);

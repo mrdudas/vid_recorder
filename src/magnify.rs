@@ -304,7 +304,7 @@ impl BandPass {
 }
 
 /// Temporal band and its magnification factor.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Band {
     pub lo: f64,
     pub hi: f64,
@@ -509,7 +509,7 @@ impl Broadband {
 /// Colour magnification: the band-passed coarse Gaussian level (spatially
 /// pooled colour) is amplified and added back on skin only.
 pub struct Colour {
-    band: Band,
+    pub(crate) band: Band,
     filter: BandPass,
 }
 

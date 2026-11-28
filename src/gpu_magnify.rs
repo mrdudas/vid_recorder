@@ -41,7 +41,8 @@ fn up_tap(x: i32, t: i32, n: i32) -> vec2<f32> {
 }
 "#;
 
-/// Gaussian blur and 2x decimation (cv2.pyrDown): src sw×sh → out w×h.
+/// Gaussian blur and 2x decimation (cv2.pyrDown): src sw×sh → out w×h;
+/// z of the dispatch picks the plane.
 const DOWN: &str = r#"
 @group(0) @binding(1) var<storage, read> src: array<f32>;
 @group(0) @binding(2) var<storage, read_write> dst: array<f32>;
@@ -49,21 +50,23 @@ const DOWN: &str = r#"
     if (g.x >= p.w || g.y >= p.h) { return; }
     let sw = i32(p.sw);
     let sh = i32(p.sh);
+    let so = i32(g.z * p.sw * p.sh);
     var v = 0.0;
     for (var j = 0; j < 5; j++) {
         let r = refl(2 * i32(g.y) + j - 2, sh) * sw;
         var acc = 0.0;
         for (var i = 0; i < 5; i++) {
-            acc += k5(i) * src[r + refl(2 * i32(g.x) + i - 2, sw)];
+            acc += k5(i) * src[so + r + refl(2 * i32(g.x) + i - 2, sw)];
         }
         v += k5(j) * acc;
     }
-    dst[g.y * p.w + g.x] = v;
+    dst[g.z * p.w * p.h + g.y * p.w + g.x] = v;
 }
 "#;
 
 /// Upsampled small (sw×sh) to w×h, `b` × big added: lap = big − up(small)
-/// (b = 1, a = −1) or g = up(small) + level (a = 1, b = 1).
+/// (b = 1, a = −1) or g = up(small) + level (a = 1, b = 1); z of the
+/// dispatch picks the plane.
 const UP: &str = r#"
 @group(0) @binding(1) var<storage, read> small: array<f32>;
 @group(0) @binding(2) var<storage, read> big: array<f32>;
@@ -72,6 +75,7 @@ const UP: &str = r#"
     if (g.x >= p.w || g.y >= p.h) { return; }
     let sw = i32(p.sw);
     let sh = i32(p.sh);
+    let so = i32(g.z * p.sw * p.sh);
     var u = 0.0;
     for (var ty = 0; ty < 3; ty++) {
         let ry = up_tap(i32(g.y), ty, sh);
@@ -79,11 +83,11 @@ const UP: &str = r#"
         var acc = 0.0;
         for (var tx = 0; tx < 3; tx++) {
             let rx = up_tap(i32(g.x), tx, sw);
-            acc += rx.y * small[i32(ry.x) * sw + i32(rx.x)];
+            acc += rx.y * small[so + i32(ry.x) * sw + i32(rx.x)];
         }
         u += ry.y * acc;
     }
-    let i = g.y * p.w + g.x;
+    let i = g.z * p.w * p.h + g.y * p.w + g.x;
     dst[i] = p.a * u + p.b * big[i];
 }
 "#;
@@ -196,14 +200,15 @@ const IIR2: &str = r#"
 }
 "#;
 
-/// One signal through the band-pass, added back: y = x + a · bandpass(x).
+/// One signal through the band-pass: y = b · x + a · bandpass(x) (added
+/// back with b = 1); z of the dispatch picks the plane.
 const IIR_ADD: &str = r#"
 @group(0) @binding(1) var<storage, read> x: array<f32>;
 @group(0) @binding(2) var<storage, read_write> z: array<f32>;
 @group(0) @binding(3) var<storage, read_write> y: array<f32>;
 @compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     if (g.x >= p.w || g.y >= p.h) { return; }
-    let i = g.y * p.w + g.x;
+    let i = g.z * p.w * p.h + g.y * p.w + g.x;
     let ns = p.sw;
     var v = x[i];
     for (var q = 0u; q < ns; q++) {
@@ -218,7 +223,7 @@ const IIR_ADD: &str = r#"
         z[k + 1u] = b2 * v - a2 * o;
         v = o;
     }
-    y[i] = x[i] + p.a * v;
+    y[i] = p.b * x[i] + p.a * v;
 }
 "#;
 
@@ -312,13 +317,11 @@ fn sample(s: u32) -> f32 {
 }
 "#;
 
-/// The export grid (cols = sw, panels = sh): the frame, then every band's
-/// magnified luma applied to the colours (c + new − luma), as rgb0 bytes.
+/// The export grid (cols = sw, panels = sh) from the panels (R, G, B
+/// planes each), as rgb0 bytes.
 const COMPOSE: &str = r#"
-@group(0) @binding(1) var<storage, read> rgb: array<f32>;
-@group(0) @binding(2) var<storage, read> luma: array<f32>;
-@group(0) @binding(3) var<storage, read> bands: array<f32>;
-@group(0) @binding(4) var<storage, read_write> grid: array<u32>;
+@group(0) @binding(1) var<storage, read> panels: array<f32>;
+@group(0) @binding(2) var<storage, read_write> grid: array<u32>;
 fn byte(v: f32) -> u32 { return u32(clamp(round(v), 0.0, 255.0)); }
 @compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     let gw = p.w * p.sw;
@@ -329,10 +332,8 @@ fn byte(v: f32) -> u32 { return u32(clamp(round(v), 0.0, 255.0)); }
     let i = (g.y % p.h) * p.w + g.x % p.w;
     var c = vec3<f32>(0.0);
     if (panel < p.sh) {
-        c = vec3<f32>(rgb[i], rgb[n + i], rgb[2u * n + i]);
-        if (panel > 0u) {
-            c += bands[(panel - 1u) * n + i] - luma[i];
-        }
+        let o = panel * 3u * n;
+        c = vec3<f32>(panels[o + i], panels[o + n + i], panels[o + 2u * n + i]);
     }
     grid[g.y * gw + g.x] = byte(c.x) | (byte(c.y) << 8u) | (byte(c.z) << 16u);
 }
@@ -341,7 +342,8 @@ fn byte(v: f32) -> u32 { return u32(clamp(round(v), 0.0, 255.0)); }
 /// Camera samples (8 or 16 bit, packed in words; `b` > 0.5: 16 bit) of a
 /// grey (`sh` 0), RGGB Bayer (1) or planar RGB (2) picture of width `sw`
 /// into R, G, B planes and luma on the 0..255 scale (× `a`), averaged over
-/// `k[0].x`² source pixels per colour (`k[0].y`: source height).
+/// `k[0].x`² source pixels per colour (`k[0].y`: source height). Bayer at
+/// full size (step 1): bilinear demosaic.
 const RAW: &str = r#"
 @group(0) @binding(1) var<storage, read> raw: array<u32>;
 @group(0) @binding(2) var<storage, read_write> rgb: array<f32>;
@@ -353,24 +355,56 @@ fn smp(i: u32) -> f32 {
 @compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     if (g.x >= p.w || g.y >= p.h) { return; }
     let s = u32(p.k[0].x);
-    let m = p.sw * u32(p.k[0].y);
+    let sh = u32(p.k[0].y);
+    let m = p.sw * sh;
     var acc = vec3<f32>(0.0);
     var cnt = vec3<f32>(0.0);
-    for (var dy = 0u; dy < s; dy++) {
-        for (var dx = 0u; dx < s; dx++) {
-            let x = g.x * s + dx;
-            let y = g.y * s + dy;
-            let j = y * p.sw + x;
-            if (p.sh == 0u) {
-                acc += vec3<f32>(smp(j));
-                cnt += vec3<f32>(1.0);
-            } else if (p.sh == 1u) {
-                let c = (x & 1u) + (y & 1u);
-                let v = smp(j);
-                if (c == 0u) { acc.x += v; cnt.x += 1.0; } else if (c == 1u) { acc.y += v; cnt.y += 1.0; } else { acc.z += v; cnt.z += 1.0; }
-            } else {
-                acc += vec3<f32>(smp(j), smp(m + j), smp(2u * m + j));
-                cnt += vec3<f32>(1.0);
+    if (p.sh == 1u && s == 1u) {
+        // Bilinear: the pixel's own colour, the cross (2 or 4) and the
+        // diagonals (4) of the 3×3 neighbourhood.
+        let w = i32(p.sw);
+        let h = i32(sh);
+        let x = i32(g.x);
+        let y = i32(g.y);
+        let xl = u32(refl(x - 1, w));
+        let xr = u32(refl(x + 1, w));
+        let yu = u32(refl(y - 1, h)) * p.sw;
+        let yd = u32(refl(y + 1, h)) * p.sw;
+        let yc = u32(y) * p.sw;
+        let c = smp(yc + u32(x));
+        let hor = 0.5 * (smp(yc + xl) + smp(yc + xr));
+        let ver = 0.5 * (smp(yu + u32(x)) + smp(yd + u32(x)));
+        let diag = 0.25 * (smp(yu + xl) + smp(yu + xr) + smp(yd + xl) + smp(yd + xr));
+        let cross = 0.5 * (hor + ver);
+        let px = g.x & 1u;
+        let py = g.y & 1u;
+        if (px == 0u && py == 0u) {
+            acc = vec3<f32>(c, cross, diag);
+        } else if (px == 1u && py == 1u) {
+            acc = vec3<f32>(diag, cross, c);
+        } else if (py == 0u) {
+            acc = vec3<f32>(hor, c, ver);
+        } else {
+            acc = vec3<f32>(ver, c, hor);
+        }
+        cnt = vec3<f32>(1.0);
+    } else {
+        for (var dy = 0u; dy < s; dy++) {
+            for (var dx = 0u; dx < s; dx++) {
+                let x = g.x * s + dx;
+                let y = g.y * s + dy;
+                let j = y * p.sw + x;
+                if (p.sh == 0u) {
+                    acc += vec3<f32>(smp(j));
+                    cnt += vec3<f32>(1.0);
+                } else if (p.sh == 1u) {
+                    let c = (x & 1u) + (y & 1u);
+                    let v = smp(j);
+                    if (c == 0u) { acc.x += v; cnt.x += 1.0; } else if (c == 1u) { acc.y += v; cnt.y += 1.0; } else { acc.z += v; cnt.z += 1.0; }
+                } else {
+                    acc += vec3<f32>(smp(j), smp(m + j), smp(2u * m + j));
+                    cnt += vec3<f32>(1.0);
+                }
             }
         }
     }
@@ -384,25 +418,98 @@ fn smp(i: u32) -> f32 {
 }
 "#;
 
-/// The live picture: the colours with the band's magnified luma (c + new −
-/// luma), as 16-bit R, G, B planes (× `a`), two samples per word, rows of
-/// `sw` words (the texture copy's alignment).
-const SHOW: &str = r#"
+/// Skin (YCrCb thresholds, as `magnify::skin_mask`): 1 or 0.
+const SKIN: &str = r#"
+@group(0) @binding(1) var<storage, read> rgb: array<f32>;
+@group(0) @binding(2) var<storage, read_write> m: array<f32>;
+@compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.x >= p.w || g.y >= p.h) { return; }
+    let n = p.w * p.h;
+    let i = g.y * p.w + g.x;
+    let r = rgb[i];
+    let gg = rgb[n + i];
+    let b = rgb[2u * n + i];
+    let y = 0.299 * r + 0.587 * gg + 0.114 * b;
+    let cr = (r - y) * 0.713 + 128.0;
+    let cb = (b - y) * 0.564 + 128.0;
+    m[i] = select(0.0, 1.0, cr > 135.0 && cr < 173.0 && cb > 77.0 && cb < 127.0 && y > 50.0);
+}
+"#;
+
+/// 5-tap erosion (sw = 0) or dilation (1) along x (sh = 0) or y (1).
+const MORPH: &str = r#"
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+@compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.x >= p.w || g.y >= p.h) { return; }
+    let w = i32(p.w);
+    let h = i32(p.h);
+    var v = src[g.y * p.w + g.x];
+    for (var t = -2; t <= 2; t++) {
+        var j = 0;
+        if (p.sh == 0u) { j = i32(g.y) * w + refl(i32(g.x) + t, w); } else { j = refl(i32(g.y) + t, h) * w + i32(g.x); }
+        if (p.sw == 0u) { v = min(v, src[j]); } else { v = max(v, src[j]); }
+    }
+    dst[g.y * p.w + g.x] = v;
+}
+"#;
+
+/// Colour panel `sh`: rgb + d · mask (R, G, B planes).
+const CMIX: &str = r#"
+@group(0) @binding(1) var<storage, read> rgb: array<f32>;
+@group(0) @binding(2) var<storage, read> d: array<f32>;
+@group(0) @binding(3) var<storage, read> mask: array<f32>;
+@group(0) @binding(4) var<storage, read_write> panels: array<f32>;
+@compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.x >= p.w || g.y >= p.h) { return; }
+    let n = p.w * p.h;
+    let i = g.y * p.w + g.x;
+    let o = p.sh * 3u * n;
+    for (var c = 0u; c < 3u; c++) {
+        panels[o + c * n + i] = rgb[c * n + i] + d[c * n + i] * mask[i];
+    }
+}
+"#;
+
+/// Motion panel `sh`: the band's magnified luma applied to the colours
+/// (c + new − luma; the frame itself with band = luma).
+const PANEL: &str = r#"
 @group(0) @binding(1) var<storage, read> rgb: array<f32>;
 @group(0) @binding(2) var<storage, read> luma: array<f32>;
 @group(0) @binding(3) var<storage, read> band: array<f32>;
-@group(0) @binding(4) var<storage, read_write> out: array<u32>;
+@group(0) @binding(4) var<storage, read_write> panels: array<f32>;
 @compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
-    if (g.x >= (p.w + 1u) / 2u || g.y >= 3u * p.h) { return; }
-    let plane = g.y / p.h;
-    let y = g.y % p.h;
+    if (g.x >= p.w || g.y >= p.h) { return; }
+    let n = p.w * p.h;
+    let i = g.y * p.w + g.x;
+    let o = p.sh * 3u * n;
+    let dv = band[i] - luma[i];
+    for (var c = 0u; c < 3u; c++) {
+        panels[o + c * n + i] = rgb[c * n + i] + dv;
+    }
+}
+"#;
+
+/// The live grid (panels w×h, `sh` columns, `k[0].x` panels) as 16-bit
+/// R, G, B planes (× `a`), two samples per word, rows of `sw` words (the
+/// texture copy's alignment).
+const GRID16: &str = r#"
+@group(0) @binding(1) var<storage, read> panels: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+    let np = u32(p.k[0].x);
+    let gw = p.w * p.sh;
+    let gh = p.h * ((np + p.sh - 1u) / p.sh);
+    if (g.x >= (gw + 1u) / 2u || g.y >= 3u * gh) { return; }
+    let plane = g.y / gh;
+    let y = g.y % gh;
     let n = p.w * p.h;
     var word = 0u;
     for (var t = 0u; t < 2u; t++) {
         let x = 2u * g.x + t;
-        if (x < p.w) {
-            let i = y * p.w + x;
-            let v = rgb[plane * n + i] + band[i] - luma[i];
+        let panel = (y / p.h) * p.sh + x / p.w;
+        if (x < gw && panel < np) {
+            let v = panels[(panel * 3u + plane) * n + (y % p.h) * p.w + x % p.w];
             word |= u32(clamp(round(v * p.a), 0.0, 65535.0)) << (16u * t);
         }
     }
@@ -423,10 +530,14 @@ enum K {
     Unpack,
     Compose,
     Raw,
-    Show,
+    Skin,
+    Morph,
+    Cmix,
+    Panel,
+    Grid16,
 }
 
-const KERNELS: [(K, &str); 12] = [
+const KERNELS: [(K, &str); 16] = [
     (K::Down, DOWN),
     (K::Up, UP),
     (K::Riesz, RIESZ),
@@ -438,7 +549,11 @@ const KERNELS: [(K, &str); 12] = [
     (K::Unpack, UNPACK),
     (K::Compose, COMPOSE),
     (K::Raw, RAW),
-    (K::Show, SHOW),
+    (K::Skin, SKIN),
+    (K::Morph, MORPH),
+    (K::Cmix, CMIX),
+    (K::Panel, PANEL),
+    (K::Grid16, GRID16),
 ];
 
 fn kernel_index(k: K) -> usize {
@@ -723,7 +838,7 @@ fn linear_ops(g: &mut Graph, lap: &[usize], sizes: &[(u32, u32)], bands: &[Band]
             let (w, h) = sizes[l];
             let n = (w * h) as usize;
             let (z, o) = (g.buf(n * ns as usize * 2), g.buf(n));
-            g.op(K::IirAdd, Params { w, h, sw: ns, a: band.alpha * wt, k, ..Default::default() }, &[lap[l], z, o], 1);
+            g.op(K::IirAdd, Params { w, h, sw: ns, a: band.alpha * wt, b: 1.0, k, ..Default::default() }, &[lap[l], z, o], 1);
             levels[l] = o;
         }
         outs.push(g.collapse(&levels, sizes));
@@ -780,27 +895,138 @@ impl Linear {
     }
 }
 
-/// Live motion magnification of one band on the window's GPU: the camera
-/// samples go up, are reduced (`step`) to R, G, B and luma, magnified, and
-/// written as 16-bit RGB planes straight into the live view's texture
-/// (`gpu_view::Picture::rgb16`); nothing comes back to the CPU.
+/// A magnification method on the GPU.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Method {
+    Phase(Vec<Band>),
+    Linear(Vec<Band>),
+    /// Colour change on skin (as [`crate::magnify::Colour`]).
+    Colour(Band),
+}
+
+impl Method {
+    /// Panels it makes (one per band).
+    pub fn panels(&self) -> usize {
+        match self {
+            Method::Phase(b) | Method::Linear(b) => b.len(),
+            Method::Colour(_) => 1,
+        }
+    }
+}
+
+/// Levels of the colour pyramid (as `magnify::Colour`).
+const COLOUR_LEVELS: usize = 4;
+
+/// Dispatches of the colour method on the R, G, B planes `rgb`: the
+/// magnified colour change (full size, 3 planes) and the skin mask.
+fn colour_ops(g: &mut Graph, rgb: usize, band: &Band, fps: f64) -> (usize, usize) {
+    let (w, h) = (g.w as u32, g.h as u32);
+    let n = (w * h) as usize;
+    let p = Params { w, h, ..Default::default() };
+    let m0 = g.buf(n);
+    g.op(K::Skin, p, &[rgb, m0], 1);
+    // Opening: erosion, then dilation, each along x and y.
+    let mut m = m0;
+    for (op, dir) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let o = g.buf(n);
+        g.op(K::Morph, Params { sw: op, sh: dir, ..p }, &[m, o], 1);
+        m = o;
+    }
+    let mask = g.blur(m, (w, h), 1, 4.0);
+    let mut sizes = vec![(w, h)];
+    let mut levels = vec![rgb];
+    for l in 0..COLOUR_LEVELS {
+        let (sw, sh) = sizes[l];
+        let (nw, nh) = (sw.div_ceil(2), sh.div_ceil(2));
+        let b = g.buf(3 * (nw * nh) as usize);
+        g.op(K::Down, Params { w: nw, h: nh, sw, sh, ..Default::default() }, &[levels[l], b], 3);
+        sizes.push((nw, nh));
+        levels.push(b);
+    }
+    let (ns, k) = sos_params(band, fps);
+    let (sw, sh) = sizes[COLOUR_LEVELS];
+    let (z, mut d) = (g.buf(3 * (sw * sh) as usize * ns as usize * 2), g.buf(3 * (sw * sh) as usize));
+    g.op(K::IirAdd, Params { w: sw, h: sh, sw: ns, a: band.alpha, b: 0.0, k, ..Default::default() }, &[levels[COLOUR_LEVELS], z, d], 3);
+    for l in (0..COLOUR_LEVELS).rev() {
+        let (bw, bh) = sizes[l];
+        let (sw, sh) = sizes[l + 1];
+        let o = g.buf(3 * (bw * bh) as usize);
+        g.op(K::Up, Params { w: bw, h: bh, sw, sh, a: 1.0, b: 0.0, ..Default::default() }, &[d, levels[l], o], 3);
+        d = o;
+    }
+    (d, mask)
+}
+
+/// Every method's dispatches on R, G, B (`rgb`) and luma, and the panels
+/// they fill (R, G, B planes each, in one buffer): the frame itself first
+/// if `original`, then every band. Returns the buffer and the panel count.
+fn panel_ops(g: &mut Graph, rgb: usize, luma: usize, methods: &[Method], fps: f64, original: bool) -> (usize, usize) {
+    enum Src {
+        Luma(usize),
+        Colour(usize, usize),
+    }
+    let mut srcs = Vec::new();
+    if original {
+        srcs.push(Src::Luma(luma));
+    }
+    let pyramid = methods.iter().any(|m| !matches!(m, Method::Colour(_))).then(|| g.laplacian(luma));
+    for m in methods {
+        match m {
+            Method::Phase(b) => {
+                let (lap, sizes) = pyramid.clone().unwrap();
+                srcs.extend(phase_ops(g, &lap, &sizes, b, fps).into_iter().map(Src::Luma));
+            }
+            Method::Linear(b) => {
+                let (lap, sizes) = pyramid.clone().unwrap();
+                srcs.extend(linear_ops(g, &lap, &sizes, b, fps).into_iter().map(Src::Luma));
+            }
+            Method::Colour(b) => {
+                let (d, mask) = colour_ops(g, rgb, b, fps);
+                srcs.push(Src::Colour(d, mask));
+            }
+        }
+    }
+    let (w, h) = (g.w as u32, g.h as u32);
+    let panels = g.buf(3 * g.w * g.h * srcs.len().max(1));
+    for (i, s) in srcs.iter().enumerate() {
+        let p = Params { w, h, sh: i as u32, ..Default::default() };
+        match *s {
+            Src::Luma(b) => g.op(K::Panel, p, &[rgb, luma, b, panels], 1),
+            Src::Colour(d, mask) => g.op(K::Cmix, p, &[rgb, d, mask, panels], 1),
+        }
+    }
+    (panels, srcs.len())
+}
+
+/// Columns of a grid of `n` panels.
+pub fn grid_cols(n: usize) -> usize {
+    (n as f64).sqrt().ceil().max(1.0) as usize
+}
+
+/// Live motion and colour magnification on the window's GPU: the camera
+/// samples go up, become R, G, B and luma (`step`: reduced; Bayer at step 1
+/// demosaicked), every method's bands are magnified, and the grid of
+/// panels is written as 16-bit RGB planes into a buffer that the live view
+/// copies into its texture (`Live::show`); nothing comes back to the CPU.
 pub struct Live {
     g: Graph,
     raw: usize,
     raw_bytes: usize,
     out: usize,
-    show: Op,
+    grid: Op,
     /// Words per output row.
     stride: u32,
-    /// The magnification the ops now carry.
-    alpha0: f32,
+    /// The magnification factor the ops now carry (relative to the bands').
+    gain: f32,
+    pub panels: usize,
+    /// Size of one panel and of the whole grid.
+    pub panel_size: (u32, u32),
     pub size: (u32, u32),
 }
 
 impl Live {
-    /// `phase`: the phase-based method, else linear. The source's shape
-    /// must stay the same (a new `Live` otherwise).
-    pub fn new(gpu: Arc<Gpu>, src: &Source, step: u32, phase: bool, band: Band, fps: f64) -> Live {
+    /// The source's shape must stay the same (a new `Live` otherwise).
+    pub fn new(gpu: Arc<Gpu>, src: &Source, step: u32, methods: &[Method], original: bool, fps: f64) -> Live {
         let (w, h) = (src.width / step, src.height / step);
         let mut g = Graph::new(gpu, w as usize, h as usize);
         let n = (w * h) as usize;
@@ -812,28 +1038,31 @@ impl Live {
         (k[0], k[1]) = (step as f32, src.height as f32);
         let p = Params { w, h, sw: src.width, sh: src.kind as u32, a: 255.0 / src.max, b: if src.wide { 1.0 } else { 0.0 }, k };
         g.op(K::Raw, p, &[raw, rgb, luma], 1);
-        let (lap, sizes) = g.laplacian(luma);
-        let outs = if phase { phase_ops(&mut g, &lap, &sizes, &[band], fps) } else { linear_ops(&mut g, &lap, &sizes, &[band], fps) };
-        let stride = (w * 2).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4;
-        let out = g.buf((stride * 3 * h) as usize);
-        let show = g.make_op(K::Show, Params { w, h, sw: stride, a: 65535.0 / 255.0, ..Default::default() }, &[rgb, luma, outs[0], out], 1);
-        let show = Op { groups: [w.div_ceil(2).div_ceil(16), (3 * h).div_ceil(16), 1], ..show };
-        Live { g, raw, raw_bytes, out, show, stride, alpha0: band.alpha, size: (w, h) }
+        let (panels, count) = panel_ops(&mut g, rgb, luma, methods, fps, original);
+        let cols = grid_cols(count) as u32;
+        let (gw, gh) = (w * cols, h * (count as u32).div_ceil(cols));
+        let stride = (gw * 2).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4;
+        let out = g.buf((stride * 3 * gh) as usize);
+        let mut k = [0f32; 32];
+        k[0] = count as f32;
+        let grid = g.make_op(K::Grid16, Params { w, h, sw: stride, sh: cols, a: 65535.0 / 255.0, k, ..Default::default() }, &[panels, out], 1);
+        let grid = Op { groups: [gw.div_ceil(2).div_ceil(16), (3 * gh).div_ceil(16), 1], ..grid };
+        Live { g, raw, raw_bytes, out, grid, stride, gain: 1.0, panels: count, panel_size: (w, h), size: (gw, gh) }
     }
 
-    /// New magnification factor (the filters keep their state).
-    pub fn set_alpha(&mut self, alpha: f32) {
-        if alpha == self.alpha0 {
+    /// Magnification × the bands' own factors (the filters keep their state).
+    pub fn set_gain(&mut self, gain: f32) {
+        if gain == self.gain || gain <= 0.0 {
             return;
         }
-        let f = alpha / self.alpha0;
+        let f = gain / self.gain;
         let q = self.g.gpu.queue();
         let (out, add) = (kernel_index(K::Out), kernel_index(K::IirAdd));
         for op in self.g.ops.iter_mut().filter(|o| o.kernel == out || o.kernel == add) {
             op.p.a *= f;
             q.write_buffer(&op.uniform, 0, &op.p.bytes());
         }
-        self.alpha0 = alpha;
+        self.gain = gain;
     }
 
     /// One picture: magnified into the output buffer (see [`Live::show`]).
@@ -854,7 +1083,7 @@ impl Live {
         let mut enc = d.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            for op in g.ops.iter().chain([&self.show]) {
+            for op in g.ops.iter().chain([&self.grid]) {
                 pass.set_pipeline(&g.pipes[op.kernel]);
                 pass.set_bind_group(0, &op.bind, &[]);
                 pass.dispatch_workgroups(op.groups[0], op.groups[1], op.groups[2]);
@@ -881,12 +1110,6 @@ impl Live {
     }
 }
 
-/// A method of the GPU export.
-pub enum Method {
-    Phase(Vec<Band>),
-    Linear(Vec<Band>),
-}
-
 /// Frames in flight in the GPU export.
 const EXPORT_SLOTS: usize = 3;
 
@@ -897,7 +1120,6 @@ const EXPORT_SLOTS: usize = 3;
 pub struct Export {
     g: Graph,
     raw: usize,
-    bands: usize,
     grid: usize,
     compose: Op,
     slots: Vec<wgpu::Buffer>,
@@ -919,21 +1141,11 @@ impl Export {
         let (rgb, luma) = (g.buf(3 * n), g.buf(n));
         let p = Params { w: w as u32, h: h as u32, ..Default::default() };
         g.op(K::Unpack, p, &[raw, rgb, luma], 1);
-        let (lap, sizes) = g.laplacian(luma);
-        let mut outs = Vec::new();
-        for m in methods {
-            outs.extend(match m {
-                Method::Phase(b) => phase_ops(&mut g, &lap, &sizes, b, fps),
-                Method::Linear(b) => linear_ops(&mut g, &lap, &sizes, b, fps),
-            });
-        }
-        let bands = g.buf(n * outs.len().max(1));
-        let panels = 1 + outs.len();
+        let (panel_buf, panels) = panel_ops(&mut g, rgb, luma, methods, fps, true);
         let rows = panels.div_ceil(cols);
         let grid = g.buf(cols * w * rows * h);
-        let compose = g.make_op(K::Compose, Params { w: w as u32, h: h as u32, sw: cols as u32, sh: panels as u32, ..Default::default() }, &[rgb, luma, bands, grid], 1);
+        let compose = g.make_op(K::Compose, Params { w: w as u32, h: h as u32, sw: cols as u32, sh: panels as u32, ..Default::default() }, &[panel_buf, grid], 1);
         let compose = Op { groups: [((cols * w) as u32).div_ceil(16), ((rows * h) as u32).div_ceil(16), 1], ..compose };
-        g.outputs = outs;
         let size = (cols * w * rows * h * 4) as u64;
         let slots = (0..EXPORT_SLOTS)
             .map(|_| {
@@ -945,7 +1157,7 @@ impl Export {
                 })
             })
             .collect();
-        Export { g, raw, bands, grid, compose, slots, pending: Default::default(), next: 0, out: Vec::new(), panels, cols }
+        Export { g, raw, grid, compose, slots, pending: Default::default(), next: 0, out: Vec::new(), panels, cols }
     }
 
     pub fn grid_size(&self) -> (usize, usize) {
@@ -974,7 +1186,8 @@ impl Export {
         let mut enc = d.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            for op in &g.ops {
+            let compose = keep.then_some(&self.compose);
+            for op in g.ops.iter().chain(compose) {
                 pass.set_pipeline(&g.pipes[op.kernel]);
                 pass.set_bind_group(0, &op.bind, &[]);
                 pass.dispatch_workgroups(op.groups[0], op.groups[1], op.groups[2]);
@@ -982,16 +1195,6 @@ impl Export {
         }
         let slot = keep.then_some(self.next);
         if keep {
-            let n = (g.w * g.h * 4) as u64;
-            for (i, &o) in g.outputs.iter().enumerate() {
-                enc.copy_buffer_to_buffer(&g.bufs[o], 0, &g.bufs[self.bands], i as u64 * n, n);
-            }
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&g.pipes[self.compose.kernel]);
-                pass.set_bind_group(0, &self.compose.bind, &[]);
-                pass.dispatch_workgroups(self.compose.groups[0], self.compose.groups[1], 1);
-            }
             let buf = &self.slots[self.next];
             enc.copy_buffer_to_buffer(&g.bufs[self.grid], 0, buf, 0, buf.size());
             self.next = (self.next + 1) % EXPORT_SLOTS;
@@ -1088,7 +1291,7 @@ mod tests {
             })
             .collect();
         let src = Source { width: w, height: h, kind: Kind::Bayer, max: 4095.0, wide: true, data: data.into() };
-        let mut live = Live::new(g.clone(), &src, 2, false, Band { lo: 0.8, hi: 1.5, alpha: 0.0 }, 25.0);
+        let mut live = Live::new(g.clone(), &src, 2, &[Method::Linear(vec![Band { lo: 0.8, hi: 1.5, alpha: 0.0 }])], false, 25.0);
         assert_eq!(live.size, (32, 24));
         let out = live_run(&g, &mut live, &src);
         let n = 32 * 24;
@@ -1100,12 +1303,77 @@ mod tests {
     }
 
     #[test]
+    fn gpu_live_bayer_full_size() {
+        let Some(g) = gpu() else { return };
+        let (w, h) = (40u32, 30u32);
+        let data: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let v: u16 = match ((i % w) % 2, (i / w) % 2) { (0, 0) => 1000, (1, 1) => 3000, _ => 2000 };
+                v.to_le_bytes()
+            })
+            .collect();
+        let src = Source { width: w, height: h, kind: Kind::Bayer, max: 4095.0, wide: true, data: data.into() };
+        // The original panel and a linear band without magnification.
+        let mut live = Live::new(g.clone(), &src, 1, &[Method::Linear(vec![Band { lo: 0.8, hi: 1.5, alpha: 0.0 }])], true, 25.0);
+        assert_eq!((live.panel_size, live.size, live.panels), ((40, 30), (80, 30), 2));
+        let out = live_run(&g, &mut live, &src);
+        for (c, v) in [1000.0, 2000.0, 3000.0].iter().enumerate() {
+            let want = v / 4095.0 * 65535.0;
+            let worst = out[c * 80 * 30..(c + 1) * 80 * 30].iter().map(|&s| (s as f32 - want).abs()).fold(0.0, f32::max);
+            assert!(worst <= 2.0, "channel {c}: off by {worst}");
+        }
+    }
+
+    #[test]
+    fn gpu_colour_matches_cpu() {
+        let Some(g) = gpu() else { return };
+        let (w, h) = (64, 48);
+        let band = Band { lo: 0.8, hi: 1.5, alpha: 80.0 };
+        let mut cpu = magnify::Colour::new(band, 25.0);
+        let mut ex = Export::new(g, &[Method::Colour(band)], 25.0, w, h, 2);
+        assert_eq!(ex.grid_size(), (2 * w, h));
+        let (mut worst, mut sum, mut n, mut moved) = (0i32, 0i64, 0i64, 0f32);
+        for t in 0..60 {
+            // Skin on the left (pulsing), grey on the right, some texture.
+            let pulse = 3.0 * (2.0 * std::f32::consts::PI * 1.2 * t as f32 / 25.0).sin();
+            let px: Vec<[f32; 3]> = (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let tex = 6.0 * ((x as f32 * 0.4).sin() + (y as f32 * 0.3).cos());
+                    if x < w / 2 { [200.0 + pulse + tex, 150.0 + tex, 120.0 + tex] } else { [100.0 + tex; 3] }
+                })
+                .collect();
+            let raw: Vec<u8> = px.iter().flat_map(|c| c.map(|v| ((v * 257.0).round() as u16).to_le_bytes())).flatten().collect();
+            let px: Vec<[f32; 3]> = raw.chunks_exact(6).map(|c| std::array::from_fn(|k| u16::from_le_bytes([c[2 * k], c[2 * k + 1]]) as f32 / 257.0)).collect();
+            let planes: Vec<Plane> = (0..3).map(|k| Plane { w, h, d: px.iter().map(|c| c[k]).collect() }).collect();
+            let want = cpu.process(&planes);
+            ex.submit(&raw, true);
+            let grid = ex.take().unwrap().unwrap().to_vec();
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * w + x;
+                    let got = &grid[(y * 2 * w + w + x) * 4..][..3];
+                    for k in 0..3 {
+                        let d = (got[k] as i32 - want[k].d[i].round().clamp(0.0, 255.0) as i32).abs();
+                        (worst, sum, n) = (worst.max(d), sum + d as i64, n + 1);
+                        if t > 30 {
+                            moved = moved.max((want[k].d[i] - planes[k].d[i]).abs());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(moved > 20.0, "the colour change is magnified ({moved})");
+        assert!(worst <= 2 && (sum as f64 / n as f64) < 0.1, "GPU vs CPU colour: max {worst}, mean {}", sum as f64 / n as f64);
+    }
+
+    #[test]
     fn gpu_live_matches_linear() {
         let Some(g) = gpu() else { return };
         let (w, h) = (97, 61);
         let band = Band { lo: 0.8, hi: 1.5, alpha: 25.0 };
         let mut lin = Linear::new(g.clone(), &[band], 25.0, w, h);
-        let mut live = Live::new(g.clone(), &Source { width: w as u32, height: h as u32, kind: Kind::Gray, max: 255.0, wide: false, data: vec![0u8; w * h].into() }, 1, false, band, 25.0);
+        let mut live = Live::new(g.clone(), &Source { width: w as u32, height: h as u32, kind: Kind::Gray, max: 255.0, wide: false, data: vec![0u8; w * h].into() }, 1, &[Method::Linear(vec![band])], false, 25.0);
         let mut worst = 0f32;
         for t in 0..20 {
             let f = frame(w, h, t);
@@ -1239,6 +1507,75 @@ mod tests {
             }
         }
         assert!((off as f64) < n as f64 * 0.01, "{off} of {n} bytes off by more than 1");
+    }
+
+    /// Live magnification speed on a 1072×1074 BayerRG12 frame (`--ignored`).
+    #[test]
+    #[ignore]
+    fn gpu_live_speed() {
+        let Some(g) = gpu() else { return };
+        let (w, h) = (1072u32, 1074u32);
+        let data: Vec<u8> = (0..w * h).flat_map(|i| ((i * 7919 % 4096) as u16).to_le_bytes()).collect();
+        let src = Source { width: w, height: h, kind: Kind::Bayer, max: 4095.0, wide: true, data: data.into() };
+        let b = |lo, hi| Band { lo, hi, alpha: 30.0 };
+        let one = vec![Method::Phase(vec![b(0.8, 1.5)])];
+        let all = vec![
+            Method::Phase(vec![b(0.8, 1.5), b(0.15, 0.5), b(3.0, 5.0), b(5.0, 8.0), b(8.0, 12.0)]),
+            Method::Linear(vec![b(0.8, 1.5), b(0.15, 0.5)]),
+            Method::Colour(b(0.8, 1.5)),
+        ];
+        let linear = vec![Method::Linear(vec![b(0.8, 1.5)])];
+        let colour = vec![Method::Colour(b(0.8, 1.5))];
+        for (name, m) in [("phase 1 band", &one), ("linear 1 band", &linear), ("colour", &colour), ("all 8 bands", &all)] {
+            for step in [1, 2] {
+                let mut live = Live::new(g.clone(), &src, step, m, true, 120.0);
+                let i = live.process(&src);
+                g.device().poll(wgpu::PollType::Wait { submission_index: Some(i), timeout: None }).unwrap();
+                let t = std::time::Instant::now();
+                let n = 120;
+                let mut last = None;
+                for _ in 0..n {
+                    last = Some(live.process(&src));
+                }
+                g.device().poll(wgpu::PollType::Wait { submission_index: last, timeout: None }).unwrap();
+                eprintln!("{name}, step {step} ({}×{}): {:.0} fps", live.panel_size.0, live.panel_size.1, n as f64 / t.elapsed().as_secs_f64());
+            }
+        }
+    }
+
+    /// Time per kernel of a live graph at 1072×1074 (`--ignored`).
+    #[test]
+    #[ignore]
+    fn gpu_live_profile() {
+        let Some(g) = gpu() else { return };
+        let (w, h) = (1072u32, 1074u32);
+        let data: Vec<u8> = (0..w * h).flat_map(|i| ((i * 7919 % 4096) as u16).to_le_bytes()).collect();
+        let src = Source { width: w, height: h, kind: Kind::Bayer, max: 4095.0, wide: true, data: data.into() };
+        let b = Band { lo: 0.8, hi: 1.5, alpha: 30.0 };
+        for (name, m) in [("phase", Method::Phase(vec![b])), ("colour", Method::Colour(b))] {
+            let mut live = Live::new(g.clone(), &src, 1, &[m], true, 120.0);
+            live.process(&src);
+            let mut per: std::collections::BTreeMap<String, f64> = Default::default();
+            let names = ["Down", "Up", "Riesz", "Step", "Iir2", "IirAdd", "Blur", "Out", "Unpack", "Compose", "Raw", "Skin", "Morph", "Cmix", "Panel", "Grid16"];
+            let ops: Vec<&Op> = live.g.ops.iter().chain([&live.grid]).collect();
+            for op in ops {
+                let t = std::time::Instant::now();
+                let mut enc = g.device().create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    for _ in 0..20 {
+                        pass.set_pipeline(&live.g.pipes[op.kernel]);
+                        pass.set_bind_group(0, &op.bind, &[]);
+                        pass.dispatch_workgroups(op.groups[0], op.groups[1], op.groups[2]);
+                    }
+                }
+                let i = g.queue().submit([enc.finish()]);
+                g.device().poll(wgpu::PollType::Wait { submission_index: Some(i), timeout: None }).unwrap();
+                *per.entry(names[op.kernel].to_string()).or_default() += t.elapsed().as_secs_f64() / 20.0 * 1000.0;
+            }
+            let total: f64 = per.values().sum();
+            eprintln!("{name}: {total:.2} ms: {}", per.iter().map(|(k, v)| format!("{k} {v:.2}")).collect::<Vec<_>>().join(", "));
+        }
     }
 
     /// Time of single kernels on the level-1 size of 1072×1074 (`--ignored`).

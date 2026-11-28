@@ -9,7 +9,7 @@ use eframe::egui;
 
 use crate::camera::{self as cam, Geometry, Limits, Mode, Ranges};
 use crate::encoder;
-use crate::live_magnify;
+use crate::{gpu_magnify, live_magnify};
 use crate::engine::{Engine, PREVIEW_INTERVAL, RecordingInfo};
 use crate::probe::{self, Level, Verdict};
 use crate::frame::{Frame, PixelFormat};
@@ -51,16 +51,17 @@ const MAGNIFY: [(&str, &str); 5] = [
     ("colour", "Színváltozás a bőrön (pulzus)"),
 ];
 
-/// Live motion magnification (`View::magnify`): id, label, phase-based
-/// (else linear), band [Hz] and default factor (as `export`'s methods).
-const LIVE_MAGNIFY: [(&str, &str, bool, f64, f64, f32); 7] = [
-    ("phase-pulse", "Fázisalapú – pulzus (0,8–1,5 Hz)", true, 0.8, 1.5, 30.0),
-    ("phase-breath", "Fázisalapú – légzés (0,15–0,5 Hz)", true, 0.15, 0.5, 20.0),
-    ("tremor-3", "Tremor 3–5 Hz", true, 3.0, 5.0, 30.0),
-    ("tremor-5", "Tremor 5–8 Hz", true, 5.0, 8.0, 30.0),
-    ("tremor-8", "Tremor 8–12 Hz", true, 8.0, 12.0, 30.0),
-    ("linear-pulse", "Lineáris – pulzus (0,8–1,5 Hz)", false, 0.8, 1.5, 25.0),
-    ("linear-breath", "Lineáris – légzés (0,15–0,5 Hz)", false, 0.15, 0.5, 15.0),
+/// Live magnification (`View::live_magnify`): id, label, method (0 phase,
+/// 1 linear, 2 colour), band [Hz] and factor (as `export`'s methods).
+const LIVE_MAGNIFY: [(&str, &str, u8, f64, f64, f32); 8] = [
+    ("phase-pulse", "Fázisalapú mozgás – pulzus (0,8–1,5 Hz)", 0, 0.8, 1.5, 30.0),
+    ("phase-breath", "Fázisalapú mozgás – légzés (0,15–0,5 Hz)", 0, 0.15, 0.5, 20.0),
+    ("tremor-3", "Tremor 3–5 Hz", 0, 3.0, 5.0, 30.0),
+    ("tremor-5", "Tremor 5–8 Hz", 0, 5.0, 8.0, 30.0),
+    ("tremor-8", "Tremor 8–12 Hz", 0, 8.0, 12.0, 30.0),
+    ("linear-pulse", "Lineáris mozgás – pulzus (0,8–1,5 Hz)", 1, 0.8, 1.5, 25.0),
+    ("linear-breath", "Lineáris mozgás – légzés (0,15–0,5 Hz)", 1, 0.15, 0.5, 15.0),
+    ("colour-pulse", "Színváltozás a bőrön – pulzus (0,8–1,5 Hz)", 2, 0.8, 1.5, 80.0),
 ];
 
 /// Recordings list (left panel) and exports.
@@ -230,6 +231,9 @@ pub struct App {
     /// engine's tap feeds it.
     mag: Option<live_magnify::Magnifier>,
     mag_on: bool,
+    /// Panels of the magnified picture shown (more than one: a grid, shown
+    /// without the sensor canvas).
+    mag_panels: usize,
     /// Dark frame of a scenario (loaded once per name; `None`: has none).
     dark: Option<(String, Option<std::sync::Arc<Dark>>)>,
     /// Dark frames being taken, and how many to take.
@@ -371,6 +375,7 @@ impl App {
             stack_settings: None,
             mag: None,
             mag_on: false,
+            mag_panels: 0,
             dark: None,
             dark_capture: None,
             dark_frames: 32,
@@ -661,13 +666,27 @@ impl App {
     /// into the GPU picture; false: not on (or nothing yet), show the
     /// picture as it is.
     fn live_magnify(&mut self, view: &View) -> bool {
-        let want = LIVE_MAGNIFY.iter().find(|e| e.0 == view.magnify).map(|&(_, _, phase, lo, hi, a0)| live_magnify::Want {
-            phase,
-            lo,
-            hi,
-            alpha: if view.magnify_alpha > 0.0 { view.magnify_alpha } else { a0 },
-        });
-        let Some(want) = want else {
+        // Phase bands share one method (one Riesz pyramid), linear too;
+        // the panels follow the list's order.
+        let (mut phase, mut linear, mut colour) = (Vec::new(), Vec::new(), Vec::new());
+        for &(_, _, kind, lo, hi, alpha) in LIVE_MAGNIFY.iter().filter(|e| view.live_magnify.iter().any(|id| id == e.0)) {
+            let band = crate::magnify::Band { lo, hi, alpha };
+            match kind {
+                0 => phase.push(band),
+                1 => linear.push(band),
+                _ => colour.push(gpu_magnify::Method::Colour(band)),
+            }
+        }
+        let mut methods = Vec::new();
+        if !phase.is_empty() {
+            methods.push(gpu_magnify::Method::Phase(phase));
+        }
+        if !linear.is_empty() {
+            methods.push(gpu_magnify::Method::Linear(linear));
+        }
+        methods.extend(colour);
+        if methods.is_empty() {
+            self.mag_panels = 0;
             if self.mag_on {
                 self.engine.set_tap(None);
                 self.mag_on = false;
@@ -676,7 +695,8 @@ impl App {
                 m.set(None);
             }
             return false;
-        };
+        }
+        let want = live_magnify::Want { methods, original: view.live_original, gain: view.live_gain, scale: view.live_scale };
         let Some(gpu) = self.gpu.clone() else { return false };
         let m = self.mag.get_or_insert_with(|| live_magnify::Magnifier::new(gpu, self.engine.pool()));
         m.set(Some(want));
@@ -684,6 +704,7 @@ impl App {
             self.engine.set_tap(Some(m.tap()));
             self.mag_on = true;
         }
+        self.mag_panels = m.panels();
         self.picture.as_mut().is_some_and(|p| m.show(p))
     }
 
@@ -928,32 +949,43 @@ impl App {
                 average_frames: v.average_frames,
                 align: v.align,
                 dark: v.dark,
-                magnify: v.magnify.clone(),
-                magnify_alpha: v.magnify_alpha,
+                live_magnify: v.live_magnify.clone(),
+                live_gain: v.live_gain,
+                live_original: v.live_original,
+                live_scale: v.live_scale,
                 ..View::default()
             };
         }
         ui.separator();
-        let entry = LIVE_MAGNIFY.iter().find(|e| e.0 == v.magnify);
-        ui.horizontal(|ui| {
-            ui.label("Mozgásnagyítás");
-            egui::ComboBox::from_id_salt("live_magnify").selected_text(entry.map_or("ki", |e| e.1)).show_ui(ui, |ui| {
-                ui.selectable_value(&mut v.magnify, String::new(), "ki");
-                for e in LIVE_MAGNIFY {
-                    ui.selectable_value(&mut v.magnify, e.0.to_string(), e.1);
+        ui.label("Mozgás- és színnagyítás (élőkép)").on_hover_text(
+            "Csak az élőképen, valós időben, a GPU-n; a felvételre nem hat. A kamera minden képét feldolgozza; a sávok felső határa a képfrekvencia fele alatt lehet. Az átlagolás és a sötétkép-levonás nem hat rá. Több sáv rácsban jelenik meg.",
+        );
+        for e in LIVE_MAGNIFY {
+            let mut on = v.live_magnify.iter().any(|id| id == e.0);
+            if ui.checkbox(&mut on, e.1).changed() {
+                v.live_magnify.retain(|id| id != e.0);
+                if on {
+                    v.live_magnify.push(e.0.to_string());
                 }
-            })
-            .response
-            .on_hover_text("Csak az élőképen, valós időben, a GPU-n; a felvételre nem hat. A kamera minden képét feldolgozza; a sáv felső határa a képfrekvencia fele alatt lehet. Az átlagolás és a sötétkép-levonás nem hat rá.");
-        });
-        if let Some(e) = entry {
-            let mut a = if v.magnify_alpha > 0.0 { v.magnify_alpha } else { e.5 };
-            ui.horizontal(|ui| {
+            }
+        }
+        if !v.live_magnify.is_empty() {
+            egui::Grid::new("live_magnify").num_columns(2).show(ui, |ui| {
                 ui.label("Nagyítás");
-                if ui.add(egui::Slider::new(&mut a, 1.0..=200.0).logarithmic(true).max_decimals(0).suffix("×")).on_hover_text("A mozgás nagyításának mértéke; a szűrők állapota megmarad.").changed() {
-                    v.magnify_alpha = a;
-                }
+                ui.add(egui::Slider::new(&mut v.live_gain, 0.1..=10.0).logarithmic(true).max_decimals(2).suffix("×"))
+                    .on_hover_text("Minden sáv saját nagyításának szorzója; a szűrők állapota megmarad.");
+                ui.end_row();
+                ui.label("Felbontás");
+                ui.horizontal(|ui| {
+                    for (s, l) in [(1, "teljes"), (2, "fél"), (4, "negyed")] {
+                        ui.radio_value(&mut v.live_scale, s, l);
+                    }
+                })
+                .response
+                .on_hover_text("Teljes felbontásban a Bayer-kép demozaikolva; nagyobb felbontás és több sáv több GPU-munka. Ha a GPU nem győzi, képek maradnak ki (kiírja).");
+                ui.end_row();
             });
+            ui.checkbox(&mut v.live_original, "Az eredeti kép is (első panel)");
             let status = self.mag.as_ref().map(|m| m.status()).unwrap_or_default();
             if !status.is_empty() {
                 ui.small(status);
@@ -1131,7 +1163,7 @@ impl App {
         let area = ui.available_rect_before_wrap();
         let fs = egui::vec2(self.frame_size.0 as f32, self.frame_size.1 as f32);
         let geo = self.geometry();
-        let sensor_view = sensor_view && fs.x > 0.0 && geo.is_some();
+        let sensor_view = sensor_view && fs.x > 0.0 && geo.is_some() && self.mag_panels <= 1;
         // Canvas size and where the frame lies on it, in camera pixels: the
         // sensor stays the canvas even while the camera is not running.
         let (canvas, img) = match geo {
@@ -3235,7 +3267,7 @@ const SHOTS: [Shot; 11] = [
     // Live motion magnification of the (moving) test pattern.
     ("5f_elo_nagyitas", |a| {
         if let Some(s) = a.engine.scenario.as_mut() {
-            (s.view.magnify, s.view.magnify_alpha) = ("linear-pulse".into(), 60.0);
+            s.view.live_magnify = vec!["linear-pulse".into(), "phase-pulse".into(), "colour-pulse".into()];
         }
     }),
     ("6_felvetel_lejatszasa", |a| {
