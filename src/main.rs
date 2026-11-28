@@ -7,6 +7,7 @@ mod export;
 mod frame;
 mod gpu_magnify;
 mod gpu_view;
+mod live_magnify;
 mod lut;
 mod magnify;
 mod probe;

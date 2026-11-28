@@ -638,18 +638,33 @@ impl Picture {
 
     /// New samples (the texture is made anew if the size or kind changed).
     pub fn upload(&mut self, src: &Source) {
-        let rows = if src.kind == Kind::Rgb { src.height * 3 } else { src.height };
-        let format = if src.wide { wgpu::TextureFormat::R16Uint } else { wgpu::TextureFormat::R8Uint };
-        if self.raw.size() != extent(src.width, rows, 1) || self.raw.format() != format {
-            self.raw = Picture::raw_texture(&self.gpu, src);
-            self.bind = Picture::bind(&self.gpu, &self.uniform, &self.raw, &self.table, &self.cube);
-        }
+        let rows = self.shape(src);
         let bpp = if src.wide { 2 } else { 1 };
         let need = (src.width * rows * bpp) as usize;
         if src.data.len() >= need {
             self.gpu.write(&self.raw, &src.data[..need], src.width * bpp);
         }
         (self.size, self.kind, self.max) = ((src.width, src.height), src.kind, src.max);
+    }
+
+    /// A texture of the source's shape; its rows.
+    fn shape(&mut self, src: &Source) -> u32 {
+        let rows = if src.kind == Kind::Rgb { src.height * 3 } else { src.height };
+        let format = if src.wide { wgpu::TextureFormat::R16Uint } else { wgpu::TextureFormat::R8Uint };
+        if self.raw.size() != extent(src.width, rows, 1) || self.raw.format() != format {
+            self.raw = Picture::raw_texture(&self.gpu, src);
+            self.bind = Picture::bind(&self.gpu, &self.uniform, &self.raw, &self.table, &self.cube);
+        }
+        rows
+    }
+
+    /// The texture for 16-bit R, G, B planes (white at 65535) written on the
+    /// GPU (`gpu_magnify::Live`).
+    pub fn rgb16(&mut self, width: u32, height: u32) -> &wgpu::Texture {
+        let src = Source { width, height, kind: Kind::Rgb, max: 65535.0, wide: true, data: Cow::Borrowed(&[]) };
+        self.shape(&src);
+        (self.size, self.kind, self.max) = ((width, height), Kind::Rgb, 65535.0);
+        &self.raw
     }
 
     /// The 1D table (see [`table`]) and the cube (`None`: no colour LUT).

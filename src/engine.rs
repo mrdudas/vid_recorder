@@ -1,9 +1,10 @@
 //! Ties camera, preview and recorder together.
 //!
 //! On the acquisition thread every frame is: checked for id gaps, copied to
-//! the preview slot if 40 ms passed since the last copy (max 25 fps), then
-//! moved to the recorder if recording. Nothing there waits on the UI, the
-//! encoder or the disk.
+//! a tap if one is set (live magnification; skipped, never waited for, when
+//! it lags), to the preview slot if 40 ms passed since the last copy (max
+//! 25 fps), then moved to the recorder if recording. Nothing there waits
+//! on the UI, the encoder or the disk.
 //!
 //! Fault tolerance ([`Engine::poll`]): a camera that is unplugged, stops
 //! sending frames or is missing when a scenario starts is reopened every
@@ -82,6 +83,20 @@ struct Shared {
     actual: Mutex<Actual>,
     preview: Mutex<Option<Frame>>,
     recorder: Mutex<Option<Recorder>>,
+    tap: Mutex<Option<Tap>>,
+}
+
+/// Every camera frame, copied, for a consumer beside the recording (the
+/// live motion magnification). At most `depth` frames are on their way;
+/// beyond that frames are skipped (counted in `skipped`), never waited for.
+/// The consumer gives the buffers back to the pool and decrements
+/// `in_flight`.
+#[derive(Clone)]
+pub struct Tap {
+    pub tx: std::sync::mpsc::SyncSender<Frame>,
+    pub in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    pub skipped: Arc<AtomicU64>,
+    pub depth: usize,
 }
 
 pub struct Engine {
@@ -123,6 +138,7 @@ impl Engine {
                 actual: Mutex::new(Actual::default()),
                 preview: Mutex::new(None),
                 recorder: Mutex::new(None),
+                tap: Mutex::new(None),
             }),
             scenario: None,
             finishing: Vec::new(),
@@ -327,6 +343,20 @@ impl Engine {
                 c.last = Some((frame.id, frame.timestamp_ns, Instant::now()));
             }
 
+            if let Some(t) = shared.tap.lock().unwrap().as_ref() {
+                if t.in_flight.load(Relaxed) < t.depth {
+                    let mut data = shared.pool.get(frame.data.len());
+                    data.copy_from_slice(&frame.data);
+                    t.in_flight.fetch_add(1, Relaxed);
+                    if let Err(std::sync::mpsc::TrySendError::Full(f) | std::sync::mpsc::TrySendError::Disconnected(f)) = t.tx.try_send(Frame { data, ..frame }) {
+                        t.in_flight.fetch_sub(1, Relaxed);
+                        shared.pool.put(f.data);
+                    }
+                } else {
+                    t.skipped.fetch_add(1, Relaxed);
+                }
+            }
+
             if last_preview.is_none_or(|t| t.elapsed() >= PREVIEW_INTERVAL) {
                 last_preview = Some(Instant::now());
                 copy_to_preview(&shared, &frame);
@@ -447,6 +477,16 @@ impl Engine {
         }
         look.observe(src);
         look.tables()
+    }
+
+    /// Send every camera frame (a copy) to `tap`; `None`: stop.
+    pub fn set_tap(&self, tap: Option<Tap>) {
+        *self.shared.tap.lock().unwrap() = tap;
+    }
+
+    /// The frame buffers (a tap's consumer gives them back here).
+    pub fn pool(&self) -> BufferPool {
+        self.shared.pool.clone()
     }
 
     /// Give a preview frame's buffer back for reuse.

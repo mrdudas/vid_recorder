@@ -8,7 +8,7 @@
 //! the spatial smoothing and the collapse run as a fixed list of dispatches
 //! built once, and the magnified luma of every band comes back.
 
-use crate::gpu_view::Gpu;
+use crate::gpu_view::{Gpu, Kind, Source};
 use crate::magnify::{Band, LEVELS, LINEAR_WEIGHT, Plane, butter_band};
 use eframe::egui_wgpu::wgpu;
 use std::sync::Arc;
@@ -338,6 +338,78 @@ fn byte(v: f32) -> u32 { return u32(clamp(round(v), 0.0, 255.0)); }
 }
 "#;
 
+/// Camera samples (8 or 16 bit, packed in words; `b` > 0.5: 16 bit) of a
+/// grey (`sh` 0), RGGB Bayer (1) or planar RGB (2) picture of width `sw`
+/// into R, G, B planes and luma on the 0..255 scale (× `a`), averaged over
+/// `k[0].x`² source pixels per colour (`k[0].y`: source height).
+const RAW: &str = r#"
+@group(0) @binding(1) var<storage, read> raw: array<u32>;
+@group(0) @binding(2) var<storage, read_write> rgb: array<f32>;
+@group(0) @binding(3) var<storage, read_write> luma: array<f32>;
+fn smp(i: u32) -> f32 {
+    if (p.b > 0.5) { return f32((raw[i / 2u] >> (16u * (i % 2u))) & 0xffffu); }
+    return f32((raw[i / 4u] >> (8u * (i % 4u))) & 0xffu);
+}
+@compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.x >= p.w || g.y >= p.h) { return; }
+    let s = u32(p.k[0].x);
+    let m = p.sw * u32(p.k[0].y);
+    var acc = vec3<f32>(0.0);
+    var cnt = vec3<f32>(0.0);
+    for (var dy = 0u; dy < s; dy++) {
+        for (var dx = 0u; dx < s; dx++) {
+            let x = g.x * s + dx;
+            let y = g.y * s + dy;
+            let j = y * p.sw + x;
+            if (p.sh == 0u) {
+                acc += vec3<f32>(smp(j));
+                cnt += vec3<f32>(1.0);
+            } else if (p.sh == 1u) {
+                let c = (x & 1u) + (y & 1u);
+                let v = smp(j);
+                if (c == 0u) { acc.x += v; cnt.x += 1.0; } else if (c == 1u) { acc.y += v; cnt.y += 1.0; } else { acc.z += v; cnt.z += 1.0; }
+            } else {
+                acc += vec3<f32>(smp(j), smp(m + j), smp(2u * m + j));
+                cnt += vec3<f32>(1.0);
+            }
+        }
+    }
+    let c = acc / max(cnt, vec3<f32>(1.0)) * p.a;
+    let n = p.w * p.h;
+    let i = g.y * p.w + g.x;
+    rgb[i] = c.x;
+    rgb[n + i] = c.y;
+    rgb[2u * n + i] = c.z;
+    luma[i] = 0.299 * c.x + 0.587 * c.y + 0.114 * c.z;
+}
+"#;
+
+/// The live picture: the colours with the band's magnified luma (c + new −
+/// luma), as 16-bit R, G, B planes (× `a`), two samples per word, rows of
+/// `sw` words (the texture copy's alignment).
+const SHOW: &str = r#"
+@group(0) @binding(1) var<storage, read> rgb: array<f32>;
+@group(0) @binding(2) var<storage, read> luma: array<f32>;
+@group(0) @binding(3) var<storage, read> band: array<f32>;
+@group(0) @binding(4) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.x >= (p.w + 1u) / 2u || g.y >= 3u * p.h) { return; }
+    let plane = g.y / p.h;
+    let y = g.y % p.h;
+    let n = p.w * p.h;
+    var word = 0u;
+    for (var t = 0u; t < 2u; t++) {
+        let x = 2u * g.x + t;
+        if (x < p.w) {
+            let i = y * p.w + x;
+            let v = rgb[plane * n + i] + band[i] - luma[i];
+            word |= u32(clamp(round(v * p.a), 0.0, 65535.0)) << (16u * t);
+        }
+    }
+    out[g.y * p.sw + g.x] = word;
+}
+"#;
+
 #[derive(Clone, Copy)]
 enum K {
     Down,
@@ -350,9 +422,11 @@ enum K {
     Out,
     Unpack,
     Compose,
+    Raw,
+    Show,
 }
 
-const KERNELS: [(K, &str); 10] = [
+const KERNELS: [(K, &str); 12] = [
     (K::Down, DOWN),
     (K::Up, UP),
     (K::Riesz, RIESZ),
@@ -363,7 +437,13 @@ const KERNELS: [(K, &str); 10] = [
     (K::Out, OUT),
     (K::Unpack, UNPACK),
     (K::Compose, COMPOSE),
+    (K::Raw, RAW),
+    (K::Show, SHOW),
 ];
+
+fn kernel_index(k: K) -> usize {
+    KERNELS.iter().position(|(x, _)| std::mem::discriminant(x) == std::mem::discriminant(&k)).unwrap()
+}
 
 /// Parameters of one dispatch (the `P` struct).
 #[derive(Clone, Copy, Default)]
@@ -394,6 +474,8 @@ struct Op {
     kernel: usize,
     bind: wgpu::BindGroup,
     groups: [u32; 3],
+    uniform: wgpu::Buffer,
+    p: Params,
 }
 
 /// Buffers and the fixed list of dispatches of one method.
@@ -490,7 +572,7 @@ impl Graph {
             mapped_at_creation: false,
         });
         self.gpu.queue().write_buffer(&ub, 0, &p.bytes());
-        let kernel = KERNELS.iter().position(|(x, _)| std::mem::discriminant(x) == std::mem::discriminant(&k)).unwrap();
+        let kernel = kernel_index(k);
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() }];
         for (i, &b) in bufs.iter().enumerate() {
             entries.push(wgpu::BindGroupEntry { binding: i as u32 + 1, resource: self.bufs[b].as_entire_binding() });
@@ -499,7 +581,7 @@ impl Graph {
             entries.push(wgpu::BindGroupEntry { binding: 7, resource: self.frame.as_entire_binding() });
         }
         let bind = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.pipes[kernel].get_bind_group_layout(0), entries: &entries });
-        Op { kernel, bind, groups: [p.w.div_ceil(16), p.h.div_ceil(16), planes] }
+        Op { kernel, bind, groups: [p.w.div_ceil(16), p.h.div_ceil(16), planes], uniform: ub, p }
     }
 
     /// Laplacian pyramid of the input: (levels, sizes); level LEVELS is
@@ -698,6 +780,107 @@ impl Linear {
     }
 }
 
+/// Live motion magnification of one band on the window's GPU: the camera
+/// samples go up, are reduced (`step`) to R, G, B and luma, magnified, and
+/// written as 16-bit RGB planes straight into the live view's texture
+/// (`gpu_view::Picture::rgb16`); nothing comes back to the CPU.
+pub struct Live {
+    g: Graph,
+    raw: usize,
+    raw_bytes: usize,
+    out: usize,
+    show: Op,
+    /// Words per output row.
+    stride: u32,
+    /// The magnification the ops now carry.
+    alpha0: f32,
+    pub size: (u32, u32),
+}
+
+impl Live {
+    /// `phase`: the phase-based method, else linear. The source's shape
+    /// must stay the same (a new `Live` otherwise).
+    pub fn new(gpu: Arc<Gpu>, src: &Source, step: u32, phase: bool, band: Band, fps: f64) -> Live {
+        let (w, h) = (src.width / step, src.height / step);
+        let mut g = Graph::new(gpu, w as usize, h as usize);
+        let n = (w * h) as usize;
+        let rows = if src.kind == Kind::Rgb { 3 * src.height } else { src.height };
+        let raw_bytes = (src.width * rows) as usize * if src.wide { 2 } else { 1 };
+        let raw = g.buf(raw_bytes.div_ceil(4));
+        let (rgb, luma) = (g.buf(3 * n), g.buf(n));
+        let mut k = [0f32; 32];
+        (k[0], k[1]) = (step as f32, src.height as f32);
+        let p = Params { w, h, sw: src.width, sh: src.kind as u32, a: 255.0 / src.max, b: if src.wide { 1.0 } else { 0.0 }, k };
+        g.op(K::Raw, p, &[raw, rgb, luma], 1);
+        let (lap, sizes) = g.laplacian(luma);
+        let outs = if phase { phase_ops(&mut g, &lap, &sizes, &[band], fps) } else { linear_ops(&mut g, &lap, &sizes, &[band], fps) };
+        let stride = (w * 2).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4;
+        let out = g.buf((stride * 3 * h) as usize);
+        let show = g.make_op(K::Show, Params { w, h, sw: stride, a: 65535.0 / 255.0, ..Default::default() }, &[rgb, luma, outs[0], out], 1);
+        let show = Op { groups: [w.div_ceil(2).div_ceil(16), (3 * h).div_ceil(16), 1], ..show };
+        Live { g, raw, raw_bytes, out, show, stride, alpha0: band.alpha, size: (w, h) }
+    }
+
+    /// New magnification factor (the filters keep their state).
+    pub fn set_alpha(&mut self, alpha: f32) {
+        if alpha == self.alpha0 {
+            return;
+        }
+        let f = alpha / self.alpha0;
+        let q = self.g.gpu.queue();
+        let (out, add) = (kernel_index(K::Out), kernel_index(K::IirAdd));
+        for op in self.g.ops.iter_mut().filter(|o| o.kernel == out || o.kernel == add) {
+            op.p.a *= f;
+            q.write_buffer(&op.uniform, 0, &op.p.bytes());
+        }
+        self.alpha0 = alpha;
+    }
+
+    /// One picture: magnified into the output buffer (see [`Live::show`]).
+    /// Queued on the GPU, no waiting; returns the submission.
+    pub fn process(&mut self, src: &Source) -> wgpu::SubmissionIndex {
+        let g = &mut self.g;
+        let (d, q) = (g.gpu.device(), g.gpu.queue());
+        let data = &src.data[..self.raw_bytes.min(src.data.len())];
+        let cut = data.len() & !3;
+        q.write_buffer(&g.bufs[self.raw], 0, &data[..cut]);
+        if cut < data.len() {
+            let mut tail = [0u8; 4];
+            tail[..data.len() - cut].copy_from_slice(&data[cut..]);
+            q.write_buffer(&g.bufs[self.raw], cut as u64, &tail);
+        }
+        q.write_buffer(&g.frame, 0, &[g.first as u32, 0, 0, 0].map(u32::to_le_bytes).concat());
+        g.first = false;
+        let mut enc = d.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            for op in g.ops.iter().chain([&self.show]) {
+                pass.set_pipeline(&g.pipes[op.kernel]);
+                pass.set_bind_group(0, &op.bind, &[]);
+                pass.dispatch_workgroups(op.groups[0], op.groups[1], op.groups[2]);
+            }
+        }
+        q.submit([enc.finish()])
+    }
+
+    /// The latest output into `target` (R16Uint, `size.0` × 3·`size.1`):
+    /// one queued copy, after every picture processed so far.
+    pub fn show(&self, target: &wgpu::Texture) {
+        let g = &self.g;
+        let (w, h) = self.size;
+        let mut enc = g.gpu.device().create_command_encoder(&Default::default());
+        enc.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &g.bufs[self.out],
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(self.stride * 4), rows_per_image: Some(3 * h) },
+            },
+            wgpu::TexelCopyTextureInfo { texture: target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::Extent3d { width: w, height: 3 * h, depth_or_array_layers: 1 },
+        );
+        g.gpu.queue().submit([enc.finish()]);
+    }
+}
+
 /// A method of the GPU export.
 pub enum Method {
     Phase(Vec<Band>),
@@ -858,6 +1041,86 @@ mod tests {
 
     fn gpu() -> Option<Arc<Gpu>> {
         Gpu::headless().ok()
+    }
+
+    /// A live target texture that can be read back, and its samples.
+    fn live_run(g: &Arc<Gpu>, live: &mut Live, src: &Source) -> Vec<u16> {
+        let (w, h) = live.size;
+        let tex = g.device().create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: 3 * h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R16Uint,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        live.process(src);
+        live.show(&tex);
+        let row = (w * 2).div_ceil(256) * 256;
+        let buf = g.device().create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * 3 * h) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut enc = g.device().create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(3 * h) } },
+            tex.size(),
+        );
+        let index = g.queue().submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        g.device().poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }).unwrap();
+        let data = buf.slice(..).get_mapped_range().unwrap();
+        (0..3 * h as usize).flat_map(|y| (0..w as usize).map(move |x| (y, x))).map(|(y, x)| {
+            let i = y * row as usize + 2 * x;
+            u16::from_le_bytes([data[i], data[i + 1]])
+        }).collect()
+    }
+
+    #[test]
+    fn gpu_live_bayer_colours() {
+        let Some(g) = gpu() else { return };
+        let (w, h) = (64u32, 48u32);
+        let data: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                let v: u16 = match (x % 2, y % 2) { (0, 0) => 1000, (1, 1) => 3000, _ => 2000 };
+                v.to_le_bytes()
+            })
+            .collect();
+        let src = Source { width: w, height: h, kind: Kind::Bayer, max: 4095.0, wide: true, data: data.into() };
+        let mut live = Live::new(g.clone(), &src, 2, false, Band { lo: 0.8, hi: 1.5, alpha: 0.0 }, 25.0);
+        assert_eq!(live.size, (32, 24));
+        let out = live_run(&g, &mut live, &src);
+        let n = 32 * 24;
+        for (c, v) in [1000.0, 2000.0, 3000.0].iter().enumerate() {
+            let want = v / 4095.0 * 65535.0;
+            let worst = out[c * n..(c + 1) * n].iter().map(|&s| (s as f32 - want).abs()).fold(0.0, f32::max);
+            assert!(worst <= 2.0, "channel {c}: off by {worst}");
+        }
+    }
+
+    #[test]
+    fn gpu_live_matches_linear() {
+        let Some(g) = gpu() else { return };
+        let (w, h) = (97, 61);
+        let band = Band { lo: 0.8, hi: 1.5, alpha: 25.0 };
+        let mut lin = Linear::new(g.clone(), &[band], 25.0, w, h);
+        let mut live = Live::new(g.clone(), &Source { width: w as u32, height: h as u32, kind: Kind::Gray, max: 255.0, wide: false, data: vec![0u8; w * h].into() }, 1, false, band, 25.0);
+        let mut worst = 0f32;
+        for t in 0..20 {
+            let f = frame(w, h, t);
+            let bytes: Vec<u8> = f.d.iter().map(|v| v.round() as u8).collect();
+            let rounded = Plane { w, h, d: bytes.iter().map(|&b| b as f32).collect() };
+            let want = &lin.process(&rounded)[0];
+            let src = Source { width: w as u32, height: h as u32, kind: Kind::Gray, max: 255.0, wide: false, data: bytes.into() };
+            let out = live_run(&g, &mut live, &src);
+            for c in 0..3 {
+                for (i, &s) in out[c * w * h..(c + 1) * w * h].iter().enumerate() {
+                    worst = worst.max((s as f32 / 257.0 - want.d[i].clamp(0.0, 255.0)).abs());
+                }
+            }
+        }
+        assert!(worst < 0.02, "live vs linear: {worst}");
     }
 
     #[test]

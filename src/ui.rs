@@ -9,6 +9,7 @@ use eframe::egui;
 
 use crate::camera::{self as cam, Geometry, Limits, Mode, Ranges};
 use crate::encoder;
+use crate::live_magnify;
 use crate::engine::{Engine, PREVIEW_INTERVAL, RecordingInfo};
 use crate::probe::{self, Level, Verdict};
 use crate::frame::{Frame, PixelFormat};
@@ -48,6 +49,18 @@ const MAGNIFY: [(&str, &str); 5] = [
     ("linear", "Lineáris Euler-mozgás (pulzus, légzés)"),
     ("broadband", "Szélessávú mozgás (szűretlen)"),
     ("colour", "Színváltozás a bőrön (pulzus)"),
+];
+
+/// Live motion magnification (`View::magnify`): id, label, phase-based
+/// (else linear), band [Hz] and default factor (as `export`'s methods).
+const LIVE_MAGNIFY: [(&str, &str, bool, f64, f64, f32); 7] = [
+    ("phase-pulse", "Fázisalapú – pulzus (0,8–1,5 Hz)", true, 0.8, 1.5, 30.0),
+    ("phase-breath", "Fázisalapú – légzés (0,15–0,5 Hz)", true, 0.15, 0.5, 20.0),
+    ("tremor-3", "Tremor 3–5 Hz", true, 3.0, 5.0, 30.0),
+    ("tremor-5", "Tremor 5–8 Hz", true, 5.0, 8.0, 30.0),
+    ("tremor-8", "Tremor 8–12 Hz", true, 8.0, 12.0, 30.0),
+    ("linear-pulse", "Lineáris – pulzus (0,8–1,5 Hz)", false, 0.8, 1.5, 25.0),
+    ("linear-breath", "Lineáris – légzés (0,15–0,5 Hz)", false, 0.15, 0.5, 15.0),
 ];
 
 /// Recordings list (left panel) and exports.
@@ -213,6 +226,10 @@ pub struct App {
     /// Preview averaging and the settings it runs with (a change restarts it).
     stacker: Stacker,
     stack_settings: Option<(String, stack::Settings)>,
+    /// Live motion magnification (every camera frame) and whether the
+    /// engine's tap feeds it.
+    mag: Option<live_magnify::Magnifier>,
+    mag_on: bool,
     /// Dark frame of a scenario (loaded once per name; `None`: has none).
     dark: Option<(String, Option<std::sync::Arc<Dark>>)>,
     /// Dark frames being taken, and how many to take.
@@ -352,6 +369,8 @@ impl App {
             styled: false,
             stacker: Stacker::new(),
             stack_settings: None,
+            mag: None,
+            mag_on: false,
             dark: None,
             dark_capture: None,
             dark_frames: 32,
@@ -623,13 +642,49 @@ impl App {
             self.message = format!("Expozíció-szabályzás: {e}");
         }
         let Some(gpu) = self.gpu.clone() else { return };
-        let p = self.picture.get_or_insert_with(|| gpu_view::Picture::new(gpu, &src));
-        p.upload(&src);
+        if self.picture.is_none() {
+            self.picture = Some(gpu_view::Picture::new(gpu, &src));
+        }
+        let magnified = self.live_magnify(&view);
+        let p = self.picture.as_mut().unwrap();
+        if !magnified {
+            p.upload(&src);
+        }
         p.set_look(&table, cube.as_ref());
         drop(src);
         if let Some(f) = plain {
             self.engine.recycle(f);
         }
+    }
+
+    /// Live motion magnification (`View::magnify`) of every camera frame
+    /// into the GPU picture; false: not on (or nothing yet), show the
+    /// picture as it is.
+    fn live_magnify(&mut self, view: &View) -> bool {
+        let want = LIVE_MAGNIFY.iter().find(|e| e.0 == view.magnify).map(|&(_, _, phase, lo, hi, a0)| live_magnify::Want {
+            phase,
+            lo,
+            hi,
+            alpha: if view.magnify_alpha > 0.0 { view.magnify_alpha } else { a0 },
+        });
+        let Some(want) = want else {
+            if self.mag_on {
+                self.engine.set_tap(None);
+                self.mag_on = false;
+            }
+            if let Some(m) = &self.mag {
+                m.set(None);
+            }
+            return false;
+        };
+        let Some(gpu) = self.gpu.clone() else { return false };
+        let m = self.mag.get_or_insert_with(|| live_magnify::Magnifier::new(gpu, self.engine.pool()));
+        m.set(Some(want));
+        if !self.mag_on {
+            self.engine.set_tap(Some(m.tap()));
+            self.mag_on = true;
+        }
+        self.picture.as_mut().is_some_and(|p| m.show(p))
     }
 
     /// White balance, brightness and contrast of the active scenario's
@@ -865,7 +920,44 @@ impl App {
             row(ui, "Vibrancia", egui::Slider::new(&mut v.vibrance, -1.0..=1.0).fixed_decimals(2), "A kevéssé telített színeket erősíti jobban, a már élénkeket kíméli.");
         });
         if ui.button("Alaphelyzet").on_hover_text("Az utófeldolgozás alapértékei; az automatikák és a sebességük marad.").clicked() {
-            *v = View { auto_white_balance: v.auto_white_balance, auto_levels: v.auto_levels, auto_rate: v.auto_rate, average: v.average, average_frames: v.average_frames, align: v.align, dark: v.dark, ..View::default() };
+            *v = View {
+                auto_white_balance: v.auto_white_balance,
+                auto_levels: v.auto_levels,
+                auto_rate: v.auto_rate,
+                average: v.average,
+                average_frames: v.average_frames,
+                align: v.align,
+                dark: v.dark,
+                magnify: v.magnify.clone(),
+                magnify_alpha: v.magnify_alpha,
+                ..View::default()
+            };
+        }
+        ui.separator();
+        let entry = LIVE_MAGNIFY.iter().find(|e| e.0 == v.magnify);
+        ui.horizontal(|ui| {
+            ui.label("Mozgásnagyítás");
+            egui::ComboBox::from_id_salt("live_magnify").selected_text(entry.map_or("ki", |e| e.1)).show_ui(ui, |ui| {
+                ui.selectable_value(&mut v.magnify, String::new(), "ki");
+                for e in LIVE_MAGNIFY {
+                    ui.selectable_value(&mut v.magnify, e.0.to_string(), e.1);
+                }
+            })
+            .response
+            .on_hover_text("Csak az élőképen, valós időben, a GPU-n; a felvételre nem hat. A kamera minden képét feldolgozza; a sáv felső határa a képfrekvencia fele alatt lehet. Az átlagolás és a sötétkép-levonás nem hat rá.");
+        });
+        if let Some(e) = entry {
+            let mut a = if v.magnify_alpha > 0.0 { v.magnify_alpha } else { e.5 };
+            ui.horizontal(|ui| {
+                ui.label("Nagyítás");
+                if ui.add(egui::Slider::new(&mut a, 1.0..=200.0).logarithmic(true).max_decimals(0).suffix("×")).on_hover_text("A mozgás nagyításának mértéke; a szűrők állapota megmarad.").changed() {
+                    v.magnify_alpha = a;
+                }
+            });
+            let status = self.mag.as_ref().map(|m| m.status()).unwrap_or_default();
+            if !status.is_empty() {
+                ui.small(status);
+            }
         }
         let frames = self.engine.actual().format.map(|f| (f, self.frame_size.0, self.frame_size.1));
         if self.dark_of(frames).is_some()
@@ -3114,7 +3206,7 @@ fn export_editor(ui: &mut egui::Ui, x: &mut ExportSettings, id: &str) {
 type Shot = (&'static str, fn(&mut App));
 
 /// Screenshot steps on the simulated camera.
-const SHOTS: [Shot; 10] = [
+const SHOTS: [Shot; 11] = [
     ("1_fooldal", |a| a.page = Page::Main),
     ("2_fooldal_felvetel", |a| {
         a.rec_name = "_kepernyokep".into();
@@ -3138,6 +3230,12 @@ const SHOTS: [Shot; 10] = [
     ("5e_utofeldolgozas", |a| {
         if let Some(s) = a.engine.scenario.as_mut() {
             (s.view.gamma, s.view.saturation, s.view.shadows) = (2.2, 1.6, 0.4);
+        }
+    }),
+    // Live motion magnification of the (moving) test pattern.
+    ("5f_elo_nagyitas", |a| {
+        if let Some(s) = a.engine.scenario.as_mut() {
+            (s.view.magnify, s.view.magnify_alpha) = ("linear-pulse".into(), 60.0);
         }
     }),
     ("6_felvetel_lejatszasa", |a| {

@@ -110,6 +110,12 @@ pub struct View {
     pub saturation: f32,
     #[serde(default)]
     pub vibrance: f32,
+    /// Live motion magnification of one band (`ui::LIVE_MAGNIFY` id; empty:
+    /// off) and its factor (0: the method's default). Live view only.
+    #[serde(default)]
+    pub magnify: String,
+    #[serde(default)]
+    pub magnify_alpha: f32,
 }
 
 fn one() -> f32 {
@@ -142,6 +148,8 @@ impl Default for View {
             highlights: 0.0,
             saturation: 1.0,
             vibrance: 0.0,
+            magnify: String::new(),
+            magnify_alpha: 0.0,
         }
     }
 }
