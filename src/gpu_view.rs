@@ -333,7 +333,13 @@ impl Look {
 }
 
 const SHADER: &str = r#"
-struct U { size: vec2<u32>, kind: u32, maxv: f32, step: u32, cube_on: u32, srgb: u32, n1: u32 };
+struct U {
+    size: vec2<u32>, kind: u32, maxv: f32, step: u32, cube_on: u32, srgb: u32, n1: u32,
+    // Focus peaking (screen only): on, edge threshold, colour (RGB bytes).
+    peak: u32, peak_level: f32, peak_colour: u32, _pad: u32,
+    // The part of the picture drawn (the magnifier: a small one).
+    uv0: vec2<f32>, uv1: vec2<f32>,
+};
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var raw: texture_2d<u32>;
 @group(0) @binding(2) var table: texture_2d<f32>;
@@ -441,9 +447,26 @@ fn graded(p: vec2<i32>) -> vec3<f32> {
     return y;
 }
 
+fn display_luma(p: vec2<i32>) -> f32 {
+    return dot(graded(clamp(p, vec2<i32>(0), vec2<i32>(u.size) - 1)), vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
 @fragment fn fs(v: VOut) -> @location(0) vec4<f32> {
-    let p = vec2<i32>(floor(clamp(v.uv, vec2<f32>(0.0), vec2<f32>(0.99999)) * vec2<f32>(u.size)));
+    let uv = u.uv0 + v.uv * (u.uv1 - u.uv0);
+    let p = vec2<i32>(floor(clamp(uv, vec2<f32>(0.0), vec2<f32>(0.99999)) * vec2<f32>(u.size)));
     var y = graded(p);
+    if (u.peak == 1u) {
+        // Focus peaking: the contrast across the pixel (central
+        // differences on the displayed brightness, at the drawn scale).
+        let d = i32(max(u.step, 1u));
+        let gx = display_luma(p + vec2<i32>(d, 0)) - display_luma(p - vec2<i32>(d, 0));
+        let gy = display_luma(p + vec2<i32>(0, d)) - display_luma(p - vec2<i32>(0, d));
+        let e = 0.5 * sqrt(gx * gx + gy * gy);
+        if (e > u.peak_level) {
+            let c = vec3<f32>(f32(u.peak_colour & 0xffu), f32((u.peak_colour >> 8u) & 0xffu), f32((u.peak_colour >> 16u) & 0xffu)) / 255.0;
+            y = mix(y, c, clamp((e - u.peak_level) / max(u.peak_level, 0.01) * 2.0 + 0.5, 0.0, 1.0));
+        }
+    }
     if (u.srgb == 1u) { y = to_linear(y); }
     return vec4<f32>(y, 1.0);
 }
@@ -584,8 +607,13 @@ pub struct Picture {
     raw: wgpu::Texture,
     table: wgpu::Texture,
     cube: wgpu::Texture,
-    uniform: wgpu::Buffer,
-    bind: wgpu::BindGroup,
+    /// The whole picture (0) and the magnifier (1) are drawn with their
+    /// own parameters.
+    uniform: [wgpu::Buffer; 2],
+    bind: [wgpu::BindGroup; 2],
+    /// Focus peaking on the screen: edge threshold (0..1 of the displayed
+    /// brightness) and colour (RGB bytes).
+    pub peaking: Option<(f32, [u8; 3])>,
     size: (u32, u32),
     kind: Kind,
     max: f32,
@@ -603,14 +631,16 @@ impl Picture {
         let raw = Picture::raw_texture(&gpu, src);
         let table = gpu.texture("table", extent(N1 as u32, 3, 1), wgpu::TextureDimension::D2, wgpu::TextureFormat::R32Float);
         let cube = gpu.texture("cube", extent(CUBE as u32, CUBE as u32, CUBE as u32), wgpu::TextureDimension::D3, wgpu::TextureFormat::Rgba16Float);
-        let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("view"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let uniform = [0, 1].map(|_| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("view"),
+                size: 64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
-        let bind = Picture::bind(&gpu, &uniform, &raw, &table, &cube);
-        let mut p = Picture { gpu, raw, table, cube, uniform, bind, size: (0, 0), kind: src.kind, max: src.max, table_now: None, cube_now: None };
+        let bind = [0, 1].map(|i| Picture::bind(&gpu, &uniform[i], &raw, &table, &cube));
+        let mut p = Picture { gpu, raw, table, cube, uniform, bind, peaking: None, size: (0, 0), kind: src.kind, max: src.max, table_now: None, cube_now: None };
         p.upload(src);
         p
     }
@@ -653,7 +683,7 @@ impl Picture {
         let format = if src.wide { wgpu::TextureFormat::R16Uint } else { wgpu::TextureFormat::R8Uint };
         if self.raw.size() != extent(src.width, rows, 1) || self.raw.format() != format {
             self.raw = Picture::raw_texture(&self.gpu, src);
-            self.bind = Picture::bind(&self.gpu, &self.uniform, &self.raw, &self.table, &self.cube);
+            self.bind = [0, 1].map(|i| Picture::bind(&self.gpu, &self.uniform[i], &self.raw, &self.table, &self.cube));
         }
         rows
     }
@@ -689,17 +719,31 @@ impl Picture {
 
     /// Draw the picture into `rect` (screen points).
     pub fn paint(&self, painter: &egui::Painter, rect: egui::Rect) {
+        self.paint_part(painter, rect, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), 0);
+    }
+
+    /// Draw the part `uv` (0..1 of the picture) into `rect`; `slot` 0: the
+    /// picture, 1: the magnifier (both can be drawn in one frame).
+    pub fn paint_part(&self, painter: &egui::Painter, rect: egui::Rect, uv: egui::Rect, slot: usize) {
         let ppp = painter.ctx().pixels_per_point();
         // Picture pixels per screen pixel: averaged over a box when shrunk.
-        let shrink = (self.size.0 as f32 / (rect.width() * ppp).max(1.0)).max(self.size.1 as f32 / (rect.height() * ppp).max(1.0));
+        let shrink = (self.size.0 as f32 * uv.width() / (rect.width() * ppp).max(1.0)).max(self.size.1 as f32 * uv.height() / (rect.height() * ppp).max(1.0));
         let mut step = (shrink.round() as u32).clamp(1, 8);
         if self.kind == Kind::Bayer && step > 1 {
             step = step.next_multiple_of(2);
         }
-        painter.add(egui_wgpu::Callback::new_paint_callback(rect, self.call(step)));
+        painter.add(egui_wgpu::Callback::new_paint_callback(rect, self.call_part(step, uv, slot)));
     }
 
     fn call(&self, step: u32) -> Paint {
+        self.call_part(step, egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), 0)
+    }
+
+    fn call_part(&self, step: u32, uv: egui::Rect, slot: usize) -> Paint {
+        let (peak, level, colour) = match self.peaking {
+            Some((l, [r, g, b])) => (1, l, r as u32 | (g as u32) << 8 | (b as u32) << 16),
+            None => (0, 0.0, 0),
+        };
         let data = [
             self.size.0,
             self.size.1,
@@ -709,8 +753,16 @@ impl Picture {
             self.cube_now.is_some() as u32,
             self.gpu.srgb as u32,
             N1 as u32,
+            peak,
+            f32::to_bits(level),
+            colour,
+            0,
+            uv.min.x.to_bits(),
+            uv.min.y.to_bits(),
+            uv.max.x.to_bits(),
+            uv.max.y.to_bits(),
         ];
-        Paint { gpu: self.gpu.clone(), bind: self.bind.clone(), uniform: self.uniform.clone(), data }
+        Paint { gpu: self.gpu.clone(), bind: self.bind[slot].clone(), uniform: self.uniform[slot].clone(), data }
     }
 }
 
@@ -793,7 +845,7 @@ impl Converter {
         let g = self.pic.gpu.clone();
         let call = self.pic.call(1);
         let bytes: Vec<u8> = call.data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        g.queue.write_buffer(&self.pic.uniform, 0, &bytes);
+        g.queue.write_buffer(&self.pic.uniform[0], 0, &bytes);
         let mut enc = g.device.create_command_encoder(&Default::default());
         for (target, pipeline) in [(&self.y, &g.rec_y), (&self.uv, &g.rec_uv)] {
             let view = target.create_view(&Default::default());
@@ -807,7 +859,7 @@ impl Converter {
                 ..Default::default()
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.pic.bind, &[]);
+            pass.set_bind_group(0, &self.pic.bind[0], &[]);
             pass.draw(0..3, 0..1);
         }
         let (w, h) = self.pic.size;
@@ -863,7 +915,7 @@ struct Paint {
     gpu: Arc<Gpu>,
     bind: wgpu::BindGroup,
     uniform: wgpu::Buffer,
-    data: [u32; 8],
+    data: [u32; 16],
 }
 
 impl egui_wgpu::CallbackTrait for Paint {
@@ -1009,6 +1061,25 @@ mod tests {
     }
 
     #[test]
+    fn gpu_focus_peaking_marks_edges_only() {
+        let Some(g) = gpu() else { return };
+        // Dark left half, light right half: one vertical edge at x = 32.
+        let (w, h) = (64u32, 8u32);
+        let src = Source { width: w, height: h, kind: Kind::Gray, max: 255.0, wide: false, data: (0..w * h).map(|i| if i % w < 32 { 60u8 } else { 190 }).collect::<Vec<u8>>().into() };
+        let mut p = Picture::new(g, &src);
+        p.set_look(&Arc::new(table(&View::default(), None, None, false)), None);
+        p.peaking = Some((0.1, [0, 0, 255]));
+        let out = render(&p, w, h, 1);
+        for (x, px) in out.iter().take(w as usize).enumerate() {
+            let blue = px[2] > 200 && px[0] < 100;
+            assert_eq!(blue, x == 31 || x == 32, "{x}: {px:?}");
+        }
+        // Off: the picture as it is.
+        p.peaking = None;
+        assert!(render(&p, w, h, 1).iter().all(|px| px[0] == px[2]));
+    }
+
+    #[test]
     fn gpu_cube_mixes_channels() {
         let Some(g) = gpu() else { return };
         // 3D LUT swapping red and blue (R fastest in the file).
@@ -1028,6 +1099,20 @@ mod tests {
         let out = render(&p, 16, 12, 1);
         let want = [3000.0 / 4095.0, 2000.0 / 4095.0, 1000.0 / 4095.0];
         assert!(out.iter().all(|&px| close(px, want, 2.0)), "{:?}", &out[..4]);
+    }
+
+    #[test]
+    fn gpu_matches_the_scopes_grade() {
+        let Some(g) = gpu() else { return };
+        // Saturation needs the cube: table and cube both on the CPU.
+        let v = View { saturation: 1.6, ..View::default() };
+        let rgb = [700u16, 2100, 3300];
+        let mut p = Picture::new(g, &flat_bayer(16, 12, rgb));
+        let (t, c) = (Arc::new(table(&v, None, None, true)), Arc::new(cube(&v, None)));
+        p.set_look(&t, Some(&c));
+        let out = render(&p, 16, 12, 1);
+        let want = crate::scopes::Grade::new(&t, Some(&c)).apply(rgb.map(|x| x as f32 / 4095.0));
+        assert!(out.iter().all(|&px| close(px, want, 2.0)), "{:?} vs {want:?}", &out[..1]);
     }
 
     #[test]

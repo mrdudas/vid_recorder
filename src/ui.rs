@@ -64,6 +64,15 @@ const LIVE_MAGNIFY: [(&str, &str, u8, f64, f64, f32); 8] = [
     ("colour-pulse", "Színváltozás a bőrön – pulzus (0,8–1,5 Hz)", 2, 0.8, 1.5, 80.0),
 ];
 
+/// Focus peaking colours (`View::peaking_colour`).
+const PEAKING_COLOURS: [(&str, [u8; 3]); 5] = [
+    ("piros", [255, 40, 40]),
+    ("sárga", [255, 230, 0]),
+    ("kék", [40, 120, 255]),
+    ("zöld", [40, 255, 80]),
+    ("fehér", [255, 255, 255]),
+];
+
 /// Recordings list (left panel) and exports.
 #[derive(Default)]
 struct RecPage {
@@ -104,6 +113,8 @@ struct Viewer {
     real_fps: Option<f64>,
     /// Running playback.
     player: Option<Player>,
+    /// Tagged frames (from the CSV): frame index, tags.
+    tags: Vec<(usize, Vec<String>)>,
 }
 
 /// Plays a video at 25 pictures per second of real time: ffmpeg decodes on
@@ -234,11 +245,35 @@ pub struct App {
     /// Panels of the magnified picture shown (more than one: a grid, shown
     /// without the sensor canvas).
     mag_panels: usize,
+    /// Focus aid: the point (0..1 of the picture), the measured square
+    /// [picture pixels], the sharpness record and what it belongs to.
+    focus_at: (f32, f32),
+    focus_side: u32,
+    focus: crate::focus::Meter,
+    focus_key: String,
     /// Dark frame of a scenario (loaded once per name; `None`: has none).
     dark: Option<(String, Option<std::sync::Arc<Dark>>)>,
     /// Dark frames being taken, and how many to take.
     dark_capture: Option<dark::Capture>,
     dark_frames: u32,
+    /// The live view's settings in the right sidebar (hideable).
+    right_open: bool,
+    /// Tags known to the system (the tag bar, in order), the one being
+    /// typed, and the moment tagged last (shown as feedback).
+    tags: Vec<String>,
+    tag_text: String,
+    tag_note: String,
+    /// Scopes under the live view: on, which (waveform, parade, histogram,
+    /// vectorscope), the look on the CPU, the latest counts and their images.
+    scopes_on: bool,
+    scope_sel: [bool; 4],
+    /// The waveforms and the histogram show the sensor's linear signal
+    /// instead of the displayed picture.
+    scope_sensor: bool,
+    scope_grade: Option<crate::scopes::Grade>,
+    scope_data: Option<crate::scopes::Data>,
+    scope_new: bool,
+    scope_tex: [Option<egui::TextureHandle>; 3],
 }
 
 /// A running recording on the main page.
@@ -376,9 +411,24 @@ impl App {
             mag: None,
             mag_on: false,
             mag_panels: 0,
+            focus_at: (0.5, 0.5),
+            focus_side: 256,
+            focus: Default::default(),
+            focus_key: String::new(),
             dark: None,
             dark_capture: None,
             dark_frames: 32,
+            right_open: true,
+            tags: crate::tags::load(),
+            tag_text: String::new(),
+            tag_note: String::new(),
+            scopes_on: false,
+            scope_sel: [true; 4],
+            scope_sensor: false,
+            scope_grade: None,
+            scope_data: None,
+            scope_new: false,
+            scope_tex: Default::default(),
         };
         let first = app.edit.clone();
         app.apply(&first);
@@ -619,7 +669,7 @@ impl App {
             let settings = stack::Settings { frames: view.average_frames, align: view.align, dark: dark.is_some() };
             if self.stack_settings.as_ref() != Some(&(name.clone(), settings)) {
                 self.stacker.reset();
-                self.stack_settings = Some((name, settings));
+                self.stack_settings = Some((name.clone(), settings));
             }
             if let Some(f) = self.stacker.push(frame, settings, dark) {
                 self.engine.recycle(f);
@@ -642,6 +692,23 @@ impl App {
         // The engine's look (shared with a corrected recording) follows
         // the picture: automatics, LUT and view settings in its tables.
         let (table, cube) = self.engine.observe(&src, self.lut.as_ref().map(|l| (l.name.clone(), l.lut.clone())));
+        if view.focus_assist
+            && let Some(v) = crate::focus::sharpness(&src, self.focus_at, self.focus_side)
+        {
+            let key = format!("{name}|{:?}|{}", self.focus_at, self.focus_side);
+            if key != self.focus_key {
+                self.focus.reset();
+                self.focus_key = key;
+            }
+            self.focus.add(v);
+        }
+        if self.scopes_on {
+            if !self.scope_grade.as_ref().is_some_and(|g| g.same(&table, cube.as_ref())) {
+                self.scope_grade = Some(crate::scopes::Grade::new(&table, cube.as_ref()));
+            }
+            self.scope_data = crate::scopes::measure(&src, self.scope_grade.as_ref().unwrap(), self.scope_sensor);
+            self.scope_new = true;
+        }
         // The program's exposure control drives the sensor from the picture.
         if let Err(e) = self.engine.regulate(crate::control::Measure::of(&src)) {
             self.message = format!("Expozíció-szabályzás: {e}");
@@ -1006,6 +1073,64 @@ impl App {
         });
     }
 
+    /// Focus aid: on/off, peaking and magnifier settings, the sharpness
+    /// meter. Screen only, never on the recording.
+    fn focus_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.engine.scenario.as_mut() else { return };
+        let v = &mut s.view;
+        ui.checkbox(&mut v.focus_assist, "Bekapcsolva").on_hover_text("Csak a képernyőn, a felvételre nem kerül rá. Kattintás vagy húzás az élőképen: a fókuszpont (a kivágás ilyenkor nem húzható).");
+        if !v.focus_assist {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut v.peaking, "Élességkiemelés").on_hover_text("Az éles kontúrok színesek: minél élesebb, annál több és erősebb.");
+            if v.peaking {
+                let i = (v.peaking_colour as usize).min(PEAKING_COLOURS.len() - 1);
+                egui::ComboBox::from_id_salt("peaking_colour").selected_text(PEAKING_COLOURS[i].0).width(70.0).show_ui(ui, |ui| {
+                    for (k, (name, _)) in PEAKING_COLOURS.iter().enumerate() {
+                        ui.selectable_value(&mut v.peaking_colour, k as u8, *name);
+                    }
+                });
+            }
+        });
+        if v.peaking {
+            ui.horizontal(|ui| {
+                ui.label("Küszöb");
+                ui.add(egui::Slider::new(&mut v.peaking_level, 0.02..=0.5).logarithmic(true).fixed_decimals(2))
+                    .on_hover_text("Kisebb: több él színes (zajos képen a zaj is). Nagyobb: csak a legélesebb kontúrok.");
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut v.magnifier, "Nagyító").on_hover_text("A fókuszpont környéke kinagyítva, az élőkép jobb alsó sarkában.");
+            if v.magnifier {
+                for z in [1, 2, 4, 8] {
+                    ui.radio_value(&mut v.magnifier_zoom, z, format!("{z}×")).on_hover_text("Képernyőpixel képpixelenként (1×: 100%).");
+                }
+            }
+        });
+        let m = &self.focus;
+        let trend = match m.trend() {
+            1 => "▲ élesedik",
+            -1 => "▼ romlik",
+            _ => "– áll",
+        };
+        ui.horizontal(|ui| {
+            ui.label("Élesség");
+            ui.add(egui::ProgressBar::new(m.of_best() as f32).desired_width(140.0).text(format!("a legjobb {:.0}%-a", 100.0 * m.of_best())));
+            ui.label(trend);
+        })
+        .response
+        .on_hover_text("A fókuszpont környékének élessége (a fényerő-átmenetek ereje, az expozíciótól függetlenül), a mérés kezdete óta mért legjobbhoz képest. Tekerd a gyűrűt arra, amerre élesedik; ha romlani kezd, átment a legjobbon: vissza a 100%-hoz.");
+        let line = format!("{:.4} · legjobb {:.4}", m.fast, m.best);
+        ui.horizontal(|ui| {
+            ui.small(line);
+            if ui.small_button("Újramérés").on_hover_text("A legjobb érték törlése (pl. új téma).").clicked() {
+                self.focus.reset();
+            }
+        });
+        ui.small("Kattintás vagy húzás az élőképen: a fókuszpont (a kivágás ilyenkor nem húzható).");
+    }
+
     /// The sensor, at the source: by hand, the camera's own automatics, or
     /// the program's control loop. Exposure and gain by hand and the loop's
     /// settings go to the streaming camera at once (also while recording);
@@ -1089,6 +1214,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Mérés");
                     for (v, label, tip) in [
+                        (scenario::Metering::Balanced, "kiegyensúlyozott", "A középre súlyozott átlagos fényerő a cél (18%). A világos részek 95% alatt maradnak, kivéve a legvilágosabb 10%-ot (lámpa, ablak a háttérben): ez beéghet, hogy a kép többi része ne sötétedjen el."),
                         (scenario::Metering::Highlights, "csúcsfény", "A legvilágosabb részek (99,5%) a cél alá kerülnek: nem ég be semmi, a szenzor a lehető legtöbb fényt kapja (legkisebb zaj). A sötétebb részeket az utófeldolgozás húzza fel."),
                         (scenario::Metering::Mean, "átlag", "Az átlagos fényerő a cél, de a csúcsfény 95% alatt marad."),
                     ] {
@@ -1155,6 +1281,14 @@ impl App {
     /// selection can be moved, resized by its edges and corners, or drawn
     /// anew (see `crop_to`).
     fn preview(&mut self, ui: &mut egui::Ui, sensor_view: bool, crop: Crop) {
+        let view = self.engine.scenario.as_ref().map(|s| s.view.clone()).unwrap_or_default();
+        let aid = view.focus_assist;
+        // Focus aid on: a click or drag on the picture moves the focus point,
+        // not the crop.
+        let crop = if aid { Crop::Off } else { crop };
+        if let Some(p) = self.picture.as_mut() {
+            p.peaking = (aid && view.peaking).then(|| (view.peaking_level, PEAKING_COLOURS[(view.peaking_colour as usize).min(PEAKING_COLOURS.len() - 1)].1));
+        }
         let Some(t) = &self.picture else {
             ui.centered_and_justified(|ui| ui.label(egui::RichText::new("Nincs kép").size(18.0).weak()));
             return;
@@ -1178,10 +1312,52 @@ impl App {
         let rect = egui::Rect::from_center_size(area.center(), canvas * scale);
         let to_screen = |p: egui::Pos2| rect.min + p.to_vec2() * scale;
         let to_cam = |p: egui::Pos2| ((p - rect.min) / scale).to_pos2().clamp(egui::Pos2::ZERO, canvas.to_pos2());
-        let resp = ui.allocate_rect(rect, if crop != Crop::Off { egui::Sense::drag() } else { egui::Sense::hover() });
+        let sense = match (crop != Crop::Off, aid) {
+            (true, true) => egui::Sense::click_and_drag(),
+            (true, false) => egui::Sense::drag(),
+            (false, true) => egui::Sense::click_and_drag(),
+            (false, false) => egui::Sense::hover(),
+        };
+        let resp = ui.allocate_rect(rect, sense);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, egui::Color32::from_gray(25));
-        t.paint(&painter, egui::Rect::from_min_max(to_screen(img.min), to_screen(img.max)));
+        let pic_rect = egui::Rect::from_min_max(to_screen(img.min), to_screen(img.max));
+        t.paint(&painter, pic_rect);
+        if aid {
+            // The focus point: a click (or drag) on the picture.
+            if (resp.is_pointer_button_down_on() || resp.clicked() || resp.secondary_clicked())
+                && let Some(pos) = resp.interact_pointer_pos()
+                && pic_rect.contains(pos)
+            {
+                let f = (pos - pic_rect.min) / pic_rect.size();
+                self.focus_at = (f.x, f.y);
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            let ppp = ui.ctx().pixels_per_point();
+            let top = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("focus_aid"))).with_clip_rect(area);
+            let yellow = egui::Color32::from_rgb(255, 210, 0);
+            // The square measured (and magnified), in picture pixels.
+            let (side_px, inset) = if view.magnifier {
+                let side = (area.width().min(area.height()) * 0.42).max(120.0);
+                let inset = egui::Rect::from_min_size(area.max - egui::vec2(side + 10.0, side + 10.0), egui::vec2(side, side));
+                ((side * ppp / view.magnifier_zoom.max(1) as f32).max(16.0), Some(inset))
+            } else {
+                (256.0, None)
+            };
+            self.focus_side = side_px.round() as u32;
+            let half = egui::vec2(side_px / ts.x, side_px / ts.y).min(egui::vec2(1.0, 1.0)) * 0.5;
+            let c = egui::pos2(self.focus_at.0.clamp(half.x, 1.0 - half.x), self.focus_at.1.clamp(half.y, 1.0 - half.y));
+            let uv = egui::Rect::from_center_size(c, half * 2.0);
+            let mark = egui::Rect::from_min_max(pic_rect.min + uv.min.to_vec2() * pic_rect.size(), pic_rect.min + uv.max.to_vec2() * pic_rect.size());
+            top.rect_stroke(mark, 0.0, egui::Stroke::new(1.5, yellow), egui::StrokeKind::Outside);
+            if let Some(inset) = inset {
+                t.paint_part(&top, inset, uv, 1);
+                top.rect_stroke(inset, 0.0, egui::Stroke::new(2.0, yellow), egui::StrokeKind::Outside);
+                top.text(inset.left_top() + egui::vec2(6.0, 4.0), egui::Align2::LEFT_TOP, format!("{}×", view.magnifier_zoom), egui::FontId::proportional(14.0), yellow);
+            }
+        }
         if let Some(r) = &self.recording {
             // Above the crop shading drawn later.
             let top = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("rec_badge")));
@@ -1407,12 +1583,17 @@ impl App {
         card(ui, "Felvételek", |ui| {
             egui::ScrollArea::vertical().id_salt("recordings").max_height(300.0).show(ui, |ui| self.recordings_list(ui));
         });
+        card(ui, "Részletek", |ui| self.details(ui));
+        card(ui, "", |ui| self.system_info(ui));
+    }
+
+    /// The live view's settings: sensor, post-processing, focus aid.
+    fn right_panel(&mut self, ui: &mut egui::Ui) {
         if self.engine.ranges().is_some() {
             card(ui, "Szenzor (a kamerában)", |ui| self.camera_light(ui));
         }
         card(ui, "Utófeldolgozás (GPU)", |ui| self.view_controls(ui));
-        card(ui, "Részletek", |ui| self.details(ui));
-        card(ui, "Rendszer", |ui| self.system_info(ui));
+        card(ui, "Fókuszsegéd", |ui| self.focus_controls(ui));
     }
 
     /// Scenario picker and the settings window's cog.
@@ -1479,12 +1660,12 @@ impl App {
         }
         let gb = |b: u64| b as f64 / 1e9;
         let cores = si.sys.cpus().len();
-        bar(ui, "CPU", si.cpu / 100.0, format!("{:.0}% ({cores} mag)", si.cpu));
+        bar(ui, "CPU", si.cpu / 100.0, format!("{:.0}% · {cores} mag", si.cpu));
         let (used, total) = si.mem;
-        bar(ui, "Memória", used as f32 / total.max(1) as f32, format!("{:.1} / {:.1} GB", gb(used), gb(total)));
+        bar(ui, "Mem", used as f32 / total.max(1) as f32, format!("{:.1} / {:.0} GB", gb(used), gb(total)));
         if let Some((free, total)) = si.disk {
             let used = total.saturating_sub(free);
-            bar(ui, "Lemez", used as f32 / total.max(1) as f32, format!("{:.0} GB szabad / {:.0} GB", gb(free), gb(total)));
+            bar(ui, "Lemez", used as f32 / total.max(1) as f32, format!("{:.0} GB szabad", gb(free)));
             // How long the free space lasts at the running recording's rate.
             if let Some(r) = &self.recording
                 && let Ok(meta) = std::fs::metadata(&r.info.video)
@@ -1546,27 +1727,29 @@ impl App {
         for (i, ex) in cards {
             let r = &self.rec.list[i];
             let (video, is_export, title) = (r.video.clone(), r.export, r.name());
-            let when = chrono::DateTime::<chrono::Local>::from(r.modified).format("%Y-%m-%d %H:%M").to_string();
-            let len = match (r.seconds, r.frames) {
-                (Some(s), Some(f)) => format!("{} · {f} kép · {:.0} fps", hms(s), f as f64 / s),
-                (_, Some(f)) => format!("{f} kép"),
-                _ => String::new(),
+            let when = chrono::DateTime::<chrono::Local>::from(r.modified).format("%m-%d %H:%M").to_string();
+            let (len, more) = match (r.seconds, r.frames) {
+                (Some(s), Some(f)) => (hms(s), format!(" · {f} kép · {:.0} fps", f as f64 / s)),
+                (_, Some(f)) => (format!("{f} kép"), String::new()),
+                _ => (String::new(), String::new()),
             };
             let sub = format!("{when} · {len} · {:.2} GB", r.bytes as f64 / 1e9);
+            let full = format!("{title}\n{}{more}", chrono::DateTime::<chrono::Local>::from(r.modified).format("%Y-%m-%d %H:%M:%S"));
             let ex: Vec<(PathBuf, String)> =
                 ex.iter().map(|&e| (self.rec.list[e].video.clone(), format!("{} · {:.2} GB", self.rec.list[e].name(), self.rec.list[e].bytes as f64 / 1e9))).collect();
             let open = self.rec.expanded.as_ref() == Some(&video);
             let fill = if open { ui.visuals().selection.bg_fill.gamma_multiply(0.35) } else { ui.visuals().faint_bg_color };
-            egui::Frame::group(ui.style()).fill(fill).inner_margin(8.0).show(ui, |ui| {
+            egui::Frame::group(ui.style()).fill(fill).inner_margin(5.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 2.0;
                 let head = ui.add_enabled_ui(!recording, |ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(&title).strong());
-                        ui.small(&sub);
+                        ui.add(egui::Label::new(egui::RichText::new(short_name(&title)).strong()).truncate());
+                        ui.add(egui::Label::new(egui::RichText::new(&sub).small()).truncate());
                     })
                     .response
                 });
-                let resp = ui.interact(head.response.rect, ui.scope_id().with(("rec_card", i)), egui::Sense::click());
+                let resp = ui.interact(head.response.rect, ui.scope_id().with(("rec_card", i)), egui::Sense::click()).on_hover_text(full);
                 if !recording && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     action = Some(if open { CardAction::Close } else { CardAction::Open(video.clone()) });
                 }
@@ -1576,7 +1759,8 @@ impl App {
                 ui.separator();
                 for (x, label) in &ex {
                     let on = viewing.as_ref() == Some(x);
-                    if ui.selectable_label(on, format!("▶ {label}")).on_hover_text("Lejátszás").clicked() {
+                    let shown = label.strip_prefix(&format!("{}_", title.rsplit_once('.').map_or(title.as_str(), |t| t.0))).unwrap_or(label);
+                    if ui.add(egui::Button::selectable(on, format!("▶ {shown}")).truncate()).on_hover_text(format!("Lejátszás: {label}")).clicked() {
                         action = Some(CardAction::Play(x.clone()));
                     }
                 }
@@ -1680,7 +1864,7 @@ impl App {
             None => {}
         }
         ui.horizontal(|ui| {
-            let b = egui::Button::new(egui::RichText::new("⇪  Export").strong().color(egui::Color32::WHITE)).fill(BLUE).min_size(egui::vec2(120.0, 32.0));
+            let b = egui::Button::new(egui::RichText::new("⇪ Export").strong().color(egui::Color32::WHITE)).fill(BLUE).min_size(egui::vec2(84.0, 26.0));
             if ui.add_enabled(export.method != "magnify" && video.exists(), b).on_hover_text(export_label(&export)).clicked() {
                 *action = Some(CardAction::Export(video.clone()));
             }
@@ -1691,7 +1875,7 @@ impl App {
                 if ui.button("Mégse").clicked() {
                     self.rec.confirm_delete = None;
                 }
-            } else if ui.add_enabled(!self.busy(video), egui::Button::new("Törlés").min_size(egui::vec2(80.0, 32.0))).clicked() {
+            } else if ui.add_enabled(!self.busy(video), egui::Button::new("Törlés").min_size(egui::vec2(60.0, 26.0))).clicked() {
                 self.rec.confirm_delete = Some(video.clone());
             }
         });
@@ -1807,10 +1991,15 @@ impl App {
             if let Some(r) = &self.recording {
                 let t = r.elapsed().as_secs_f64();
                 let color = if paused { ORANGE } else { RED };
-                ui.label(egui::RichText::new(format!("{} {}", if paused { "⏸" } else { "●" }, hms(t))).size(22.0).strong().color(color));
+                ui.label(egui::RichText::new(format!("{} {}", if paused { "⏸" } else { "●" }, hms(t))).size(17.0).strong().color(color));
                 ui.label(format!("{} · {} kép", file_name(&r.info.video), r.info.stats.written.load(Relaxed)));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.toggle_value(&mut self.right_open, "Élőkép-beállítások").on_hover_text("A jobb oldali sáv: szenzor, utófeldolgozás, fókuszsegéd.");
+                ui.toggle_value(&mut self.scopes_on, "Görbék").on_hover_text("Hullámforma, RGB-parádé, hisztogram és vektorszkóp az élőkép alatt (csak a képernyőn).");
+            });
         });
+        ui.horizontal(|ui| self.tag_bar(ui));
         // Second line: camera state, last message, background work.
         ui.horizontal(|ui| {
             let (color, text) = self.health();
@@ -1837,6 +2026,278 @@ impl App {
         });
     }
 
+    /// Scopes of the live picture, as displayed: luma waveform, RGB
+    /// parade, histogram, vectorscope.
+    fn scopes_panel(&mut self, ui: &mut egui::Ui) {
+        use crate::scopes::LEVELS;
+        const NAMES: [&str; 4] = ["Hullámforma", "RGB-parádé", "Hisztogram", "Vektorszkóp"];
+        ui.horizontal_wrapped(|ui| {
+            for (on, name) in self.scope_sel.iter_mut().zip(NAMES) {
+                ui.checkbox(on, name);
+            }
+            ui.separator();
+            ui.label("Fényerő és hisztogram:");
+            ui.selectable_value(&mut self.scope_sensor, false, "megjelenített").on_hover_text("A képernyőn látható kép, az utófeldolgozással (fehéregyensúly, szintek, görbék, LUT).");
+            ui.selectable_value(&mut self.scope_sensor, true, "szenzor").on_hover_text("A szenzorról lejövő jel, lineárisan, a teljes skála %-ában, utófeldolgozás nélkül: ez mutatja, mi ég be ténylegesen a szenzoron (bármely csatorna ≥ 98,5%) és mi bukik be (≤ 1%). A vektorszkóp mindig a megjelenített képet mutatja.");
+
+        });
+        if self.scope_new
+            && let Some(d) = &self.scope_data
+        {
+            self.scope_new = false;
+            let images = [crate::scopes::waveform(d), crate::scopes::parade(d), crate::scopes::vectorscope(d)];
+            for (slot, (img, name)) in self.scope_tex.iter_mut().zip(images.into_iter().zip(["wave", "parade", "vector"])) {
+                match slot {
+                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                    None => *slot = Some(ui.ctx().load_texture(format!("scope_{name}"), img, egui::TextureOptions::LINEAR)),
+                }
+            }
+        }
+        let area = ui.available_rect_before_wrap().shrink2(egui::vec2(4.0, 4.0));
+        ui.allocate_rect(area, egui::Sense::hover());
+        let Some(d) = &self.scope_data else {
+            ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, "Nincs kép", egui::FontId::proportional(16.0), ui.visuals().weak_text_color());
+            return;
+        };
+        let h = area.height();
+        let sel: Vec<usize> = (0..4).filter(|&i| self.scope_sel[i]).collect();
+        if sel.is_empty() {
+            return;
+        }
+        let gap = 8.0;
+        let square = if self.scope_sel[3] { h } else { 0.0 };
+        let others = sel.iter().filter(|&&i| i != 3).count() as f32;
+        let free = area.width() - square - gap * (sel.len() as f32 - 1.0);
+        let wide = if others > 0.0 { (free / others).max(40.0) } else { 0.0 };
+        let p = ui.painter_at(area);
+        let grid = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(40));
+        let label = egui::Color32::from_gray(150);
+        let font = egui::FontId::proportional(11.0);
+        let mut x = area.left();
+        for i in sel {
+            let w = if i == 3 { square } else { wide };
+            let r = egui::Rect::from_min_size(egui::pos2(x, area.top()), egui::vec2(w, h));
+            x += w + gap;
+            p.rect_filled(r, 2.0, egui::Color32::from_gray(8));
+            let levels = |p: &egui::Painter| {
+                for k in 0..=4 {
+                    let y = r.bottom() - r.height() * k as f32 / 4.0;
+                    p.line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], grid);
+                    p.text(egui::pos2(r.left() + 2.0, y), if k == 4 { egui::Align2::LEFT_TOP } else { egui::Align2::LEFT_BOTTOM }, format!("{}", k * 25), font.clone(), label);
+                }
+            };
+            let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            match i {
+                0 | 1 => {
+                    if let Some(t) = &self.scope_tex[i] {
+                        p.image(t.id(), r, full, egui::Color32::WHITE);
+                    }
+                    if i == 1 {
+                        for k in 1..3 {
+                            let xs = r.left() + r.width() * k as f32 / 3.0;
+                            p.line_segment([egui::pos2(xs, r.top()), egui::pos2(xs, r.bottom())], egui::Stroke::new(1.0, egui::Color32::from_gray(70)));
+                        }
+                    }
+                    levels(&p);
+                }
+                2 => {
+                    // R, G, B as lines, luma filled; scaled to the tallest
+                    // bin inside (the clipped ends may tower).
+                    let top = d.hist.iter().flat_map(|hh| hh[1..LEVELS - 1].iter()).copied().max().unwrap_or(1).max(1) as f32 * 1.05;
+                    let pt = |b: usize, n: u32| egui::pos2(r.left() + r.width() * b as f32 / (LEVELS - 1) as f32, r.bottom() - r.height() * (n as f32 / top).min(1.0));
+                    let mut mesh = egui::Mesh::default();
+                    let fill = egui::Color32::from_white_alpha(60);
+                    for b in 0..LEVELS {
+                        let q = pt(b, d.hist[3][b]);
+                        mesh.colored_vertex(q, fill);
+                        mesh.colored_vertex(egui::pos2(q.x, r.bottom()), fill);
+                        if b > 0 {
+                            let k = (b * 2) as u32;
+                            mesh.add_triangle(k - 2, k - 1, k);
+                            mesh.add_triangle(k - 1, k, k + 1);
+                        }
+                    }
+                    p.add(mesh);
+                    for (c, col) in [egui::Color32::from_rgb(230, 60, 60), egui::Color32::from_rgb(60, 210, 60), egui::Color32::from_rgb(70, 120, 255)].into_iter().enumerate() {
+                        let pts: Vec<_> = (0..LEVELS).map(|b| pt(b, d.hist[c][b])).collect();
+                        p.add(egui::Shape::line(pts, egui::Stroke::new(1.2, col)));
+                    }
+                    for k in 1..4 {
+                        let xs = r.left() + r.width() * k as f32 / 4.0;
+                        p.line_segment([egui::pos2(xs, r.top()), egui::pos2(xs, r.bottom())], grid);
+                    }
+                    // Clipped: share of the samples at the ends.
+                    let (lo, hi) = (d.crushed * 100.0, d.burnt * 100.0);
+                    p.text(r.left_top() + egui::vec2(4.0, 2.0), egui::Align2::LEFT_TOP, format!("bebukott {lo:.1}% · beégett {hi:.1}%"), font.clone(), label);
+                }
+                _ => {
+                    if let Some(t) = &self.scope_tex[2] {
+                        p.image(t.id(), r, full, egui::Color32::WHITE);
+                    }
+                    let c = r.center();
+                    let s = r.width();
+                    let to = |u: f32, v: f32| egui::pos2(r.left() + u * s, r.top() + v * s);
+                    p.circle_stroke(c, s * 0.5 * 0.98, grid);
+                    p.line_segment([egui::pos2(r.left(), c.y), egui::pos2(r.right(), c.y)], grid);
+                    p.line_segment([egui::pos2(c.x, r.top()), egui::pos2(c.x, r.bottom())], grid);
+                    // Skin tone line (123°, between red and yellow).
+                    let a = 123f32.to_radians();
+                    p.line_segment([c, c + egui::vec2(a.cos(), -a.sin()) * s * 0.5], egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(255, 190, 140, 90)));
+                    // 75% colour bar targets.
+                    for (name, rgb) in [("R", [0.75, 0.0, 0.0]), ("Yl", [0.75, 0.75, 0.0]), ("G", [0.0, 0.75, 0.0]), ("Cy", [0.0, 0.75, 0.75]), ("B", [0.0, 0.0, 0.75]), ("Mg", [0.75, 0.0, 0.75])] {
+                        let (u, v) = crate::scopes::chroma(rgb);
+                        let q = to(u, v);
+                        p.rect_stroke(egui::Rect::from_center_size(q, egui::vec2(10.0, 10.0)), 0.0, egui::Stroke::new(1.0, egui::Color32::from_gray(140)), egui::StrokeKind::Middle);
+                        let out = (q - c).normalized() * 12.0;
+                        p.text(q + out, egui::Align2::CENTER_CENTER, name, font.clone(), label);
+                    }
+                }
+            }
+            let what = if d.sensor && i != 3 { format!("{} · szenzor", NAMES[i]) } else { NAMES[i].to_string() };
+            p.text(r.right_top() + egui::vec2(-4.0, 2.0), egui::Align2::RIGHT_TOP, what, font.clone(), if d.sensor && i != 3 { egui::Color32::from_rgb(230, 170, 60) } else { label });
+        }
+    }
+
+    /// Tags: a box to type one (completed from the known ones with Tab,
+    /// Enter tags the moment), then the known tags in a scrolling row: a
+    /// click tags the moment, × deletes the tag from the list, dragging
+    /// reorders them.
+    fn tag_bar(&mut self, ui: &mut egui::Ui) {
+        let id = ui.make_persistent_id("tag_text");
+        let out = egui::TextEdit::singleline(&mut self.tag_text)
+            .id(id)
+            .hint_text("címke (Tab: kiegészítés, Enter: hozzáadás)")
+            .desired_width(260.0)
+            .lock_focus(true)
+            .show(ui);
+        let focused = out.response.has_focus();
+        let suggestion = crate::tags::complete(&self.tags, &self.tag_text).map(String::from);
+        if let Some(sug) = &suggestion {
+            if focused && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+                self.tag_text = sug.clone();
+                let mut st = out.state.clone();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(sug.chars().count()))));
+                st.store(ui.ctx(), id);
+            } else {
+                // The rest of a completion in grey after the typed text.
+                let typed = self.tag_text.trim_start();
+                let lower = typed.to_lowercase();
+                let rest = sug.to_lowercase().starts_with(&lower).then(|| sug.chars().skip(typed.chars().count()).collect::<String>());
+                match rest {
+                    Some(rest) if focused => {
+                        let pos = out.galley_pos + egui::vec2(out.galley.size().x, 0.0);
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        ui.painter().with_clip_rect(out.text_clip_rect).text(pos, egui::Align2::LEFT_TOP, rest, font, ui.visuals().weak_text_color());
+                    }
+                    _ => {
+                        ui.weak(format!("→ {sug} (Tab)"));
+                    }
+                }
+            }
+        }
+        if out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            let t = crate::tags::clean(&self.tag_text);
+            if !t.is_empty() {
+                self.tag_moment(&t);
+                self.tag_text.clear();
+            }
+            out.response.request_focus();
+        }
+        if !self.tag_note.is_empty() {
+            ui.weak(&self.tag_note);
+        }
+        ui.separator();
+        // The known tags.
+        let mut action: Option<(usize, bool)> = None;
+        let mut moved: Option<(usize, usize)> = None;
+        egui::ScrollArea::horizontal().id_salt("tags").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let font = egui::FontId::proportional(14.0);
+                for (i, tag) in self.tags.iter().enumerate() {
+                    let v = ui.visuals().clone();
+                    let galley = ui.painter().layout_no_wrap(tag.clone(), font.clone(), v.text_color());
+                    let size = egui::vec2(galley.size().x + 32.0, 22.0);
+                    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                    let cross = egui::Rect::from_min_max(egui::pos2(rect.max.x - 20.0, rect.min.y), rect.max);
+                    let on_cross = resp.hover_pos().is_some_and(|p| cross.contains(p));
+                    if resp.dragged() {
+                        resp.dnd_set_drag_payload(i);
+                    }
+                    if let Some(from) = resp.dnd_release_payload::<usize>() {
+                        moved = Some((*from, i));
+                    }
+                    let target = resp.dnd_hover_payload::<usize>().is_some_and(|f| *f != i);
+                    let fill = if resp.dragged() {
+                        v.selection.bg_fill
+                    } else if resp.hovered() && !on_cross {
+                        v.widgets.hovered.bg_fill
+                    } else {
+                        v.widgets.inactive.bg_fill
+                    };
+                    let p = ui.painter();
+                    p.rect_filled(rect, 11.0, fill);
+                    if target {
+                        p.rect_stroke(rect, 11.0, egui::Stroke::new(2.0, ORANGE), egui::StrokeKind::Outside);
+                    }
+                    p.galley(rect.min + egui::vec2(10.0, (rect.height() - galley.size().y) / 2.0), galley, v.text_color());
+                    let ink = if on_cross { RED } else { v.weak_text_color() };
+                    p.text(cross.center(), egui::Align2::CENTER_CENTER, "×", egui::FontId::proportional(15.0), ink);
+                    let resp = resp.on_hover_text("Kattintás: a pillanat címkéje · ×: törlés a listából · húzás: átrendezés");
+                    if resp.clicked() {
+                        action = Some((i, on_cross));
+                    }
+                }
+            });
+        });
+        if let Some((from, to)) = moved.filter(|(a, b)| a != b) {
+            let t = self.tags.remove(from);
+            self.tags.insert(to, t);
+            self.save_tags();
+        }
+        match action {
+            Some((i, true)) => {
+                self.tags.remove(i);
+                self.save_tags();
+            }
+            Some((i, false)) => {
+                let t = self.tags[i].clone();
+                self.tag_moment(&t);
+            }
+            None => {}
+        }
+    }
+
+    fn save_tags(&mut self) {
+        if let Err(e) = crate::tags::save(&self.tags) {
+            self.message = e;
+        }
+    }
+
+    /// Tag the moment: while recording the frame at the press, while
+    /// playing back the frame shown. The tag joins the known ones.
+    fn tag_moment(&mut self, tag: &str) {
+        if !self.tags.iter().any(|t| t == tag) {
+            self.tags.push(tag.to_string());
+            self.save_tags();
+        }
+        if let Some(r) = &self.recording {
+            r.info.stats.tag(tag);
+            self.tag_note = format!("„{tag}” → felvétel, {}", hms(r.elapsed().as_secs_f64()));
+        } else if let Some(v) = &mut self.rec.viewer {
+            let row = (v.t * v.info.fps).round() as usize;
+            let csv = v.path.with_extension("csv");
+            match crate::tags::edit(&csv, row, tag, true) {
+                Ok(()) => {
+                    v.tags = crate::tags::read(&csv);
+                    self.tag_note = format!("„{tag}” → {row}. képkocka");
+                }
+                Err(e) => self.message = format!("Címke: {e}"),
+            }
+        } else {
+            self.tag_note = format!("„{tag}” a listába került (nincs felvétel vagy lejátszás)");
+        }
+    }
+
     /// Start (resume) or pause the playback of the open recording.
     fn play(&mut self, on: bool) {
         let Some(v) = &mut self.rec.viewer else { return };
@@ -1858,47 +2319,30 @@ impl App {
     /// Technical numbers of the camera and the running recording.
     fn details(&mut self, ui: &mut egui::Ui) {
         let st = self.engine.stats();
-        egui::Grid::new("details").num_columns(2).spacing([12.0, 4.0]).max_col_width(ui.available_width() - 140.0).show(ui, |ui| {
-            if let Some(a) = self.engine.scenario.clone() {
-                ui.label("A kamera küld");
-                actual_mode(ui, &a, &self.engine.actual(), !self.engine.hw_crop());
-                ui.end_row();
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let row = |ui: &mut egui::Ui, v: String| {
+            ui.add(egui::Label::new(egui::RichText::new(v).small()).wrap());
+        };
+        row(ui, self.engine.camera_name());
+        if let Some(a) = self.engine.scenario.clone() {
+            actual_mode(ui, &a, &self.engine.actual(), !self.engine.hw_crop());
+        }
+        let lost = st.lost_at_camera.load(Relaxed);
+        let bad = self.engine.camera_errors();
+        row(ui, format!("{} kép · {lost} elveszett{}", st.received.load(Relaxed), if bad > 0 { format!(" · {bad} hibás") } else { String::new() }));
+        if let Some(r) = &self.recording {
+            let s = &r.info.stats;
+            row(ui, format!("{} írva · {} sorban · {} eldobva", s.written.load(Relaxed), s.queued.load(Relaxed) - s.written.load(Relaxed), s.dropped.load(Relaxed)));
+            if let Some(enc) = *s.encoder.lock().unwrap() {
+                row(ui, enc.to_string());
             }
-            let mut row = |k: &str, v: String| {
-                ui.label(k);
-                ui.add(egui::Label::new(v).wrap());
-                ui.end_row();
-            };
-            row("Kamera", self.engine.camera_name());
-            let lost = st.lost_at_camera.load(Relaxed);
-            let bad = self.engine.camera_errors();
-            row("Fogadott kép", format!("{} · elveszett {lost}{}", st.received.load(Relaxed), if bad > 0 { format!(" · hibás {bad}") } else { String::new() }));
-            if let Some(c) = self.engine.scenario.as_ref().map(|s| &s.camera) {
-                let max = self.engine.max_fps().map_or(String::new(), |m| format!(" (max. {m:.1})"));
-                row("Kért kép", format!("{}×{} ({}, {}) {} · {} fps{max}", c.width, c.height, c.offset_x, c.offset_y, c.pixel_format.name(), c.frame_rate));
+            if let Some(n) = s.format_note.lock().unwrap().as_ref() {
+                ui.colored_label(RED, n.clone());
             }
-            if let Some(r) = &self.recording {
-                let s = &r.info.stats;
-                row(
-                    "Felvétel",
-                    format!(
-                        "{} írva · {} sorban · {} eldobva",
-                        s.written.load(Relaxed),
-                        s.queued.load(Relaxed) - s.written.load(Relaxed),
-                        s.dropped.load(Relaxed)
-                    ),
-                );
-                if let Some(enc) = *s.encoder.lock().unwrap() {
-                    row("Kódoló", enc.to_string());
-                }
-                if let Some(n) = s.format_note.lock().unwrap().as_ref() {
-                    row("Formátum", n.clone());
-                }
-                if let Some(e) = s.error.lock().unwrap().as_ref() {
-                    row("Hiba", e.clone());
-                }
+            if let Some(e) = s.error.lock().unwrap().as_ref() {
+                ui.colored_label(RED, e.clone());
             }
-        });
+        }
     }
 
     /// Settings page: scenario bar on top, then the settings in collapsible
@@ -2284,7 +2728,7 @@ impl App {
                     } else {
                         ui.label("Mérés");
                         ui.horizontal(|ui| {
-                            for (v, label) in [(scenario::Metering::Highlights, "csúcsfény (nem ég be)"), (scenario::Metering::Mean, "átlag")] {
+                            for (v, label) in [(scenario::Metering::Balanced, "kiegyensúlyozott"), (scenario::Metering::Highlights, "csúcsfény (nem ég be)"), (scenario::Metering::Mean, "átlag")] {
                                 if ui.radio(c.metering == v, label).clicked() && c.metering != v {
                                     (c.metering, c.program_target) = (v, v.default_target());
                                 }
@@ -2487,7 +2931,7 @@ impl App {
     fn open_viewer(&mut self, path: PathBuf) {
         let real_fps = self.rec.list.iter().find(|r| r.video == path).and_then(|r| Some(r.frames? as f64 / r.seconds?));
         self.rec.viewer = Some(match recordings::media_info(&path) {
-            Ok(info) => Viewer { path, info, t: 0.0, shown: None, busy: None, picture: None, error: None, real_fps, player: None },
+            Ok(info) => Viewer { tags: crate::tags::read(&path.with_extension("csv")), path, info, t: 0.0, shown: None, busy: None, picture: None, error: None, real_fps, player: None },
             Err(e) => Viewer {
                 path,
                 info: MediaInfo { width: 0, height: 0, duration: 0.0, fps: 25.0, pix_fmt: String::new(), format: None, curve: false },
@@ -2498,6 +2942,7 @@ impl App {
                 error: Some(e),
                 real_fps,
                 player: None,
+                tags: Vec::new(),
             },
         });
     }
@@ -2599,6 +3044,52 @@ impl App {
         if v.player.is_some() && seek.changed() && v.t != before {
             let speed = v.real_fps.map_or(1.0, |f| v.info.fps / f);
             v.player = Some(Player::start(v.path.clone(), v.info.clone(), v.t, speed));
+        }
+        if !v.tags.is_empty() && v.info.duration > 0.0 {
+            // Tagged frames as ticks on the slider's rail.
+            let r = seek.rect;
+            let knob = r.height() / 2.5;
+            let rail = ui.spacing().slider_width - 2.0 * knob;
+            for (row, _) in &v.tags {
+                let x = r.left() + knob + (*row as f64 / v.info.fps / end.max(1e-9)).min(1.0) as f32 * rail;
+                ui.painter().line_segment([egui::pos2(x, r.bottom() - 6.0), egui::pos2(x, r.bottom() + 2.0)], egui::Stroke::new(2.0, ORANGE));
+            }
+            let now = (v.t * v.info.fps).round() as usize;
+            let mut jump = None;
+            let mut remove = None;
+            egui::ScrollArea::horizontal().id_salt("viewer_tags").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Címkék:");
+                    for (row, tags) in &v.tags {
+                        let here = *row == now;
+                        let text = format!("{:.2} s: {}", *row as f64 / v.info.fps, tags.join(", "));
+                        if ui.add(egui::Button::new(text).small().selected(here)).on_hover_text(format!("{row}. képkocka; kattintás: ide ugrik")).clicked() {
+                            jump = Some(*row);
+                        }
+                        if here {
+                            for t in tags {
+                                if ui.small_button(format!("× {t}")).on_hover_text("A címke törlése erről a képkockáról").clicked() {
+                                    remove = Some(t.clone());
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+            if let Some(row) = jump {
+                v.t = (row as f64 / v.info.fps).clamp(0.0, end);
+                if v.player.is_some() {
+                    let speed = v.real_fps.map_or(1.0, |f| v.info.fps / f);
+                    v.player = Some(Player::start(v.path.clone(), v.info.clone(), v.t, speed));
+                }
+            }
+            if let Some(t) = remove {
+                let csv = v.path.with_extension("csv");
+                match crate::tags::edit(&csv, now, &t, false) {
+                    Ok(()) => v.tags = crate::tags::read(&csv),
+                    Err(e) => v.error = Some(format!("Címke: {e}")),
+                }
+            }
         }
         if let Some(e) = &v.error {
             ui.colored_label(egui::Color32::from_rgb(200, 60, 50), e);
@@ -2824,10 +3315,19 @@ impl eframe::App for App {
             self.transport_bar(ui);
             ui.add_space(4.0);
         });
-        egui::Panel::left("left").resizable(false).exact_size(400.0).show(ui, |ui| {
+        egui::Panel::left("left").resizable(false).exact_size(220.0).show(ui, |ui| {
             ui.add_space(8.0);
             egui::ScrollArea::vertical().show(ui, |ui| self.left_panel(ui));
         });
+        let mut open = self.right_open;
+        egui::Panel::right("right").resizable(false).exact_size(380.0).show_collapsible(ui, &mut open, |ui| {
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().id_salt("right").show(ui, |ui| self.right_panel(ui));
+        });
+        self.right_open = open;
+        if self.scopes_on && self.rec.viewer.is_none() {
+            egui::Panel::bottom("scopes").resizable(false).exact_size(260.0).show(ui, |ui| self.scopes_panel(ui));
+        }
         if self.page == Page::Settings {
             let mut open = true;
             egui::Window::new("Beállítások")
@@ -3027,27 +3527,41 @@ fn actual_mode(ui: &mut egui::Ui, s: &Scenario, a: &crate::engine::Actual, sw_cr
 /// A collapsible group of settings.
 /// A card of the left panel.
 fn card(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::group(ui.style()).inner_margin(10.0).corner_radius(6.0).show(ui, |ui| {
+    egui::Frame::group(ui.style()).inner_margin(6.0).corner_radius(6.0).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(egui::RichText::new(title).strong().size(15.0));
-        ui.add_space(2.0);
+        if !title.is_empty() {
+            ui.label(egui::RichText::new(title).strong().size(15.0));
+            ui.add_space(2.0);
+        }
         add(ui);
     });
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 }
 
 /// A labelled bar: green, orange above 70%, red above 90%.
 fn bar(ui: &mut egui::Ui, label: &str, frac: f32, text: String) {
     let frac = frac.clamp(0.0, 1.0);
-    ui.horizontal(|ui| {
-        ui.add_sized([62.0, 18.0], egui::Label::new(label));
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
-        let color = if frac > 0.9 { RED } else if frac > 0.7 { ORANGE } else { GREEN };
-        p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * frac, rect.height())), 3.0, color);
-        p.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), ui.visuals().strong_text_color());
-    });
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+    let color = if frac > 0.9 { RED } else if frac > 0.7 { ORANGE } else { GREEN };
+    p.rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * frac, rect.height())), 3.0, color.gamma_multiply(0.8));
+    let ink = ui.visuals().strong_text_color();
+    let font = egui::FontId::proportional(12.0);
+    p.text(rect.left_center() + egui::vec2(5.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), ink);
+    p.text(rect.right_center() - egui::vec2(5.0, 0.0), egui::Align2::RIGHT_CENTER, text, font, ink);
+}
+
+/// A recording's name for the narrow list: the date-time names
+/// ("rec_20261128_101315.mkv") as "11-28 10:13:15", others without extension.
+fn short_name(name: &str) -> String {
+    let (stem, _) = name.rsplit_once('.').unwrap_or((name, ""));
+    let d: Vec<char> = stem.strip_prefix("rec_").unwrap_or("").chars().collect();
+    if d.len() == 15 && d[8] == '_' && d.iter().enumerate().all(|(i, c)| i == 8 || c.is_ascii_digit()) {
+        let s = |a: usize, b: usize| d[a..b].iter().collect::<String>();
+        return format!("{}-{} {}:{}:{}", s(4, 6), s(6, 8), s(9, 11), s(11, 13), s(13, 15));
+    }
+    stem.to_string()
 }
 
 /// "1:02:03" or "2:03.4".
@@ -3084,7 +3598,7 @@ enum Icon {
 
 /// A tape recorder button: the symbol everyone knows, drawn, not a glyph.
 fn transport(ui: &mut egui::Ui, icon: Icon, enabled: bool, active: bool, hint: &str) -> egui::Response {
-    let size = egui::vec2(72.0, 48.0);
+    let size = egui::vec2(56.0, 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
     let v = ui.visuals();
     let fill = if active && matches!(icon, Icon::Rec) {
@@ -3109,7 +3623,7 @@ fn transport(ui: &mut egui::Ui, icon: Icon, enabled: bool, active: bool, hint: &
         v.strong_text_color()
     };
     let c = rect.center();
-    let r = 13.0;
+    let r = 7.0;
     match icon {
         Icon::Rec => {
             p.circle_filled(c, r, ink);
@@ -3238,13 +3752,20 @@ fn export_editor(ui: &mut egui::Ui, x: &mut ExportSettings, id: &str) {
 type Shot = (&'static str, fn(&mut App));
 
 /// Screenshot steps on the simulated camera.
-const SHOTS: [Shot; 11] = [
+const SHOTS: [Shot; 14] = [
     ("1_fooldal", |a| a.page = Page::Main),
     ("2_fooldal_felvetel", |a| {
         a.rec_name = "_kepernyokep".into();
         a.start_recording();
     }),
-    ("3_fooldal_leallitva", |a| a.stop_recording()),
+    // A tag on the recording (not into the known tags' file).
+    ("3_fooldal_leallitva", |a| {
+        if let Some(r) = &a.recording {
+            r.info.stats.tag("_teszt");
+        }
+        a.tag_note = "„_teszt” → felvétel".into();
+        a.stop_recording();
+    }),
     ("4_fooldal_export", |a| {
         if let (Some((v, _)), Some(s)) = (a.last_rec.clone(), &a.engine.scenario) {
             a.rec.queue.push_back((v, s.export.clone()));
@@ -3270,6 +3791,23 @@ const SHOTS: [Shot; 11] = [
             s.view.live_magnify = vec!["linear-pulse".into(), "phase-pulse".into(), "colour-pulse".into()];
         }
     }),
+    // Focus aid: peaking, magnifier, sharpness meter.
+    ("5g_fokuszseged", |a| {
+        if let Some(s) = a.engine.scenario.as_mut() {
+            s.view.live_magnify.clear();
+            (s.view.focus_assist, s.view.magnifier_zoom) = (true, 4);
+        }
+        a.focus_at = (0.3, 0.4);
+    }),
+    // Scopes under the live view (the focus aid off).
+    ("5h_gorbek", |a| {
+        if let Some(s) = a.engine.scenario.as_mut() {
+            s.view.focus_assist = false;
+        }
+        a.scopes_on = true;
+    }),
+    // The same with the sensor's signal.
+    ("5i_gorbek_szenzor", |a| a.scope_sensor = true),
     ("6_felvetel_lejatszasa", |a| {
         a.page = Page::Main;
         a.refresh_recordings();

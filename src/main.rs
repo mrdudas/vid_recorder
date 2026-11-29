@@ -4,6 +4,7 @@ mod curve;
 mod encoder;
 mod engine;
 mod export;
+mod focus;
 mod frame;
 mod gpu_magnify;
 mod gpu_view;
@@ -12,10 +13,12 @@ mod lut;
 mod magnify;
 mod probe;
 mod stack;
+mod tags;
 mod dark;
 mod recordings;
 mod recorder;
 mod scenario;
+mod scopes;
 mod u3v;
 mod ui;
 mod uvc;
@@ -368,8 +371,8 @@ fn live_test(args: &[String]) -> Result<bool, String> {
     // Frame continuity from the CSV.
     let csv = std::fs::read_to_string(&info.csv).map_err(|e| e.to_string())?;
     let rows: Vec<(u64, u64)> = csv.lines().skip(1).filter_map(|l| {
-        let (t, i) = l.split_once(',')?;
-        Some((t.parse().ok()?, i.parse().ok()?))
+        let mut f = l.split(',');
+        Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
     }).collect();
     let gaps: u64 = rows.windows(2).map(|w| w[1].1.saturating_sub(w[0].1 + 1)).sum();
     let max_dt = rows.windows(2).map(|w| w[1].0.saturating_sub(w[0].0)).max().unwrap_or(0) as f64 / 1e6;

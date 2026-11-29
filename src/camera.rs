@@ -144,10 +144,6 @@ pub trait Camera: Send {
     fn limits(&mut self, _s: &CameraSettings) -> Result<Limits, String> {
         Err("ez a kamera nem adja meg a határait".into())
     }
-    /// Highest frame rate the camera allows with the applied settings.
-    fn max_fps(&self) -> Option<f64> {
-        None
-    }
     /// Ranges read at the last `apply`; `None`: the camera does not tell
     /// (UVC: its modes are the choices).
     fn ranges(&self) -> Option<Ranges> {

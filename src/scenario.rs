@@ -123,10 +123,30 @@ pub struct View {
     /// Reduction: 1 full size, 2 half, 4 quarter.
     #[serde(default = "two")]
     pub live_scale: u32,
+    /// Focus aid (screen only): a sharpness meter at the focus point, with
+    /// focus peaking (edges over `peaking_level`, 0..1 of the displayed
+    /// brightness, in `peaking_colour`: index of `ui::PEAKING_COLOURS`)
+    /// and a magnifier (`magnifier_zoom` screen pixels per picture pixel).
+    #[serde(default)]
+    pub focus_assist: bool,
+    #[serde(default = "yes")]
+    pub peaking: bool,
+    #[serde(default = "peaking_level")]
+    pub peaking_level: f32,
+    #[serde(default)]
+    pub peaking_colour: u8,
+    #[serde(default = "yes")]
+    pub magnifier: bool,
+    #[serde(default = "two")]
+    pub magnifier_zoom: u32,
 }
 
 fn one() -> f32 {
     1.0
+}
+
+fn peaking_level() -> f32 {
+    0.12
 }
 
 fn yes() -> bool {
@@ -167,6 +187,12 @@ impl Default for View {
             live_gain: 1.0,
             live_original: true,
             live_scale: 2,
+            focus_assist: false,
+            peaking: true,
+            peaking_level: peaking_level(),
+            peaking_colour: 0,
+            magnifier: true,
+            magnifier_zoom: 2,
         }
     }
 }
@@ -219,8 +245,8 @@ pub struct CameraSettings {
     pub program: bool,
     #[serde(default)]
     pub metering: Metering,
-    /// What the loop aims at, 0..1 of full scale: the bright end (99.5th
-    /// percentile of the brightest channel) or the mean.
+    /// What the loop aims at, 0..1 of full scale: the mean (balanced, mean)
+    /// or the bright end (99.5th percentile of the brightest channel).
     #[serde(default = "program_target")]
     pub program_target: f64,
     /// How fast the loop follows [Hz].
@@ -231,9 +257,13 @@ pub struct CameraSettings {
 /// What the program's exposure control measures.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub enum Metering {
+    /// The centre-weighted mean on the target (18%), the bright end kept
+    /// below full scale except for the brightest 10% (lamps, a window
+    /// behind the subject): as a camera's own automatic, but steadier.
+    #[default]
+    Balanced,
     /// The bright end just below full scale (expose to the right): no
     /// burnt-out highlights, the most light the sensor can take.
-    #[default]
     Highlights,
     /// The mean brightness, with the highlights kept from burning out.
     Mean,
@@ -243,13 +273,13 @@ impl Metering {
     pub fn default_target(self) -> f64 {
         match self {
             Metering::Highlights => 0.8,
-            Metering::Mean => 0.18,
+            Metering::Mean | Metering::Balanced => 0.18,
         }
     }
 }
 
 fn program_target() -> f64 {
-    0.8
+    0.18
 }
 
 fn program_rate() -> f64 {
@@ -319,7 +349,7 @@ impl Default for Scenario {
                 reverse_y: false,
                 extra: BTreeMap::new(),
                 program: false,
-                metering: Metering::Highlights,
+                metering: Metering::Balanced,
                 program_target: program_target(),
                 program_rate: program_rate(),
             },

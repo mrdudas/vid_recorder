@@ -442,11 +442,6 @@ impl Engine {
         self.camera.as_ref().is_none_or(|(_, c)| c.hw_crop())
     }
 
-    /// Highest frame rate the camera allows with the active settings.
-    pub fn max_fps(&self) -> Option<f64> {
-        self.camera.as_ref().and_then(|(_, c)| c.max_fps())
-    }
-
     fn stopped_camera(&mut self, s: &Scenario) -> Result<&mut Box<dyn Camera>, String> {
         if self.is_recording() {
             return Err("cannot probe while recording".into());

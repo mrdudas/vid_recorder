@@ -29,8 +29,6 @@ pub struct U3vCamera {
     stream_errors: Arc<AtomicU64>,
     /// Set by the stream thread when the camera is unplugged.
     lost: Arc<AtomicBool>,
-    /// Highest frame rate the camera allowed at the last `apply`.
-    max_fps: Option<f64>,
     geometry: Option<Geometry>,
     ranges: Option<Ranges>,
     /// Width, Height and the offsets are writable (hardware crop).
@@ -143,7 +141,6 @@ impl U3vCamera {
             thread: None,
             stream_errors: Arc::new(AtomicU64::new(0)),
             lost: Arc::new(AtomicBool::new(false)),
-            max_fps: None,
             geometry: None,
             ranges: None,
         })
@@ -156,7 +153,6 @@ impl Camera for U3vCamera {
     }
 
     fn apply(&mut self, s: &CameraSettings) -> Result<(), String> {
-        self.max_fps = None;
         let mut p = self.cam.params_ctxt().map_err(|e| e.to_string())?;
         // Chunk data may be left on (e.g. by Vimba); we don't use it, and
         // cameleon fails to parse the Alvium's chunk payloads.
@@ -212,7 +208,6 @@ impl Camera for U3vCamera {
         // The maximum now reflects format, size and exposure.
         let _ = set_bool(&mut p, "AcquisitionFrameRateEnable", true);
         let max = float_max(&mut p, "AcquisitionFrameRate").ok();
-        self.max_fps = max;
         if let Some(max) = max.filter(|&m| s.frame_rate > m + 1e-3) {
             return Err(format!(
                 "the camera does at most {max:.1} fps with {}x{} {} and {}",
@@ -253,9 +248,6 @@ impl Camera for U3vCamera {
         Ok(())
     }
 
-    fn max_fps(&self) -> Option<f64> {
-        self.max_fps
-    }
 
     fn geometry(&self) -> Option<Geometry> {
         self.geometry

@@ -37,6 +37,17 @@ pub struct RecStats {
     pub encoder: Mutex<Option<&'static str>>,
     /// Set when the camera delivers another format than the scenario asked for.
     pub format_note: Mutex<Option<String>>,
+    /// The newest frame handed to the writer, and tags waiting for their
+    /// frame: (frame id at the press, tag); written on the first row from it.
+    pub last_id: AtomicU64,
+    pub tags: Mutex<Vec<(u64, String)>>,
+}
+
+impl RecStats {
+    /// Tag the moment: the newest frame of the camera.
+    pub fn tag(&self, tag: &str) {
+        self.tags.lock().unwrap().push((self.last_id.load(Relaxed), tag.to_string()));
+    }
 }
 
 pub struct Recorder {
@@ -75,7 +86,7 @@ impl Recorder {
             return Err(format!("{} already exists", video_path.display()));
         }
         let mut csv = BufWriter::with_capacity(1 << 20, File::create(&csv_path).map_err(|e| e.to_string())?);
-        writeln!(csv, "timestamp,frameID").map_err(|e| e.to_string())?;
+        writeln!(csv, "{}", crate::tags::HEADER).map_err(|e| e.to_string())?;
 
         let capacity = (QUEUE_BUDGET_BYTES / frame_bytes.max(1)).clamp(16, 100_000);
         let (tx, rx) = sync_channel(capacity);
@@ -108,6 +119,7 @@ impl Recorder {
     /// Hand a frame to the writer. Never blocks.
     pub fn push(&self, frame: Frame, pool: &BufferPool) {
         let Some(tx) = &self.tx else { return };
+        self.stats.last_id.store(frame.id, Relaxed);
         if self.stats.paused.load(Relaxed) {
             pool.put(frame.data);
             return;
@@ -233,7 +245,8 @@ impl Writer {
         if let Err(e) = stdin.write_all(data) {
             return Err(self.died(e));
         }
-        writeln!(self.csv, "{},{}", f.timestamp_ns, f.id).map_err(|e| format!("csv: {e}"))?;
+        let tags = self.tags_of(f.id);
+        writeln!(self.csv, "{},{},{tags}", f.timestamp_ns, f.id).map_err(|e| format!("csv: {e}"))?;
         self.stats.written.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -263,9 +276,27 @@ impl Writer {
         if let Err(e) = stdin.write_all(data) {
             return Err(self.died(e));
         }
-        writeln!(self.csv, "{ts},{id}").map_err(|e| format!("csv: {e}"))?;
+        let tags = self.tags_of(id);
+        writeln!(self.csv, "{ts},{id},{tags}").map_err(|e| format!("csv: {e}"))?;
         self.stats.written.fetch_add(1, Relaxed);
         Ok(())
+    }
+
+    /// The tags due on frame `id` (pressed at or before it).
+    fn tags_of(&self, id: u64) -> String {
+        let mut pending = self.stats.tags.lock().unwrap();
+        if pending.is_empty() {
+            return String::new();
+        }
+        let mut due = Vec::new();
+        pending.retain(|(at, t)| {
+            let now = *at <= id;
+            if now && !due.contains(t) {
+                due.push(t.clone());
+            }
+            !now
+        });
+        due.join(";")
     }
 
     /// ffmpeg quit: its own message tells why.
