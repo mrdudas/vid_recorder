@@ -66,6 +66,17 @@ pub const PROFILES: &[Profile] = &[
         args: &["-c:v", "hevc_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "10", "-qp_p", "10"],
         container: "mkv",
     },
+    // Corrected recording on Intel Macs: the 2016 MacBook Pro (Skylake)
+    // encodes 1944×1470 at ~74 fps with it, HEVC only ~20 fps, neither in
+    // 10 bit (2026-11-29). 8 bit only.
+    Profile {
+        id: "h264_videotoolbox",
+        label: "VideoToolbox H.264 (macOS) (veszteséges, 8 bit)",
+        hardware: true,
+        lossless_bits: 0,
+        args: &["-c:v", "h264_videotoolbox", "-b:v", "200M", "-allow_sw", "0"],
+        container: "mkv",
+    },
     Profile {
         id: "hevc_videotoolbox",
         label: "VideoToolbox HEVC (macOS) (veszteséges)",
@@ -177,14 +188,43 @@ pub fn available() -> &'static [&'static Profile] {
     })
 }
 
-/// Encoder for the corrected picture (10-bit YUV 4:2:0): "auto" takes the
-/// first working hardware encoder, else the first lossless 10-bit one.
+/// Whether a hardware encoder really encodes 10 bit (Main10) here; some
+/// (VideoToolbox on Intel Macs) fall back to 8 bit with only a warning.
+/// Software encoders take 10 bit as it is.
+pub fn ten_bit(p: &Profile) -> bool {
+    static TEN: OnceLock<Vec<&'static str>> = OnceLock::new();
+    if !p.hardware {
+        return true;
+    }
+    TEN.get_or_init(|| {
+        let probe = |p: &'static Profile| {
+            let out = Command::new(ffmpeg_path())
+                .args(["-hide_banner", "-loglevel", "warning", "-f", "lavfi", "-i", "testsrc2=s=640x480:r=25", "-frames:v", "5", "-pix_fmt", "p010le"])
+                .args(p.args)
+                .args(["-profile:v", "main10", "-f", "null", "-"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .output();
+            out.is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stderr).to_lowercase().contains("profile"))
+        };
+        let handles: Vec<_> = available().iter().filter(|p| p.hardware).map(|&p| std::thread::spawn(move || (p.id, probe(p)))).collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).filter(|(_, ok)| *ok).map(|(id, _)| id).collect()
+    })
+    .contains(&p.id)
+}
+
+/// Encoder for the corrected picture (YUV 4:2:0, 10 bit where the encoder
+/// can, else 8): "auto" takes the first hardware encoder that does 10 bit,
+/// else a hardware H.264 (the fastest 8-bit one), else any hardware one,
+/// else the first lossless 10-bit one.
 pub fn resolve_corrected(id: &str) -> Result<&'static Profile, String> {
     let avail = available();
     if id == "auto" {
-        return avail
-            .iter()
-            .find(|p| p.hardware)
+        let hw = || avail.iter().filter(|p| p.hardware);
+        return hw()
+            .find(|p| ten_bit(p))
+            .or_else(|| hw().find(|p| p.id.starts_with("h264")))
+            .or_else(|| hw().next())
             .or_else(|| avail.iter().find(|p| p.lossless_bits >= 10))
             .copied()
             .ok_or_else(|| format!("no working encoder (ffmpeg: {})", ffmpeg_path().display()));

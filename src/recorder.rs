@@ -3,8 +3,10 @@
 //!
 //! The acquisition thread never blocks on disk or encoder: it only pushes
 //! into the queue. The queue is sized from a memory budget so that encoder or
-//! disk stalls are absorbed. If it ever overflows the frame is counted as
-//! dropped, which must not happen in a correctly sized setup.
+//! disk stalls are absorbed. If it ever overflows, the encoder cannot keep
+//! up: the recording stops with an error (`RecStats::overflow`, the engine
+//! stops it) instead of losing frames silently; what was queued is still
+//! written and the file is closed normally.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -28,6 +30,9 @@ pub struct RecStats {
     pub written: AtomicU64,
     pub dropped: AtomicU64,
     pub queued: AtomicU64,
+    /// The queue overflowed: the encoder or the disk is too slow. The
+    /// engine stops the recording.
+    pub overflow: AtomicBool,
     pub finished: AtomicBool,
     /// Paused: frames are not written (the CSV shows the gap in frame IDs
     /// and timestamps).
@@ -78,7 +83,11 @@ impl Recorder {
         // Fail early if nothing can encode the requested format; the encoder
         // is chosen again from the first frame's actual format.
         let gpu = if look.is_some() { Some(Gpu::headless()?) } else { None };
-        let container = if look.is_some() { encoder::resolve_corrected(encoder_id)? } else { encoder::resolve(encoder_id, format)? }.container;
+        let profile = if look.is_some() { encoder::resolve_corrected(encoder_id)? } else { encoder::resolve(encoder_id, format)? };
+        let container = profile.container;
+        // Corrected: NV12 for encoders without 10 bit (they would fall back
+        // to 8 bit anyway, slower and with only a warning).
+        let bits8 = look.is_some() && !encoder::ten_bit(profile);
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         let video_path = dir.join(format!("{name}.{container}"));
         let csv_path = dir.join(format!("{name}.csv"));
@@ -103,6 +112,7 @@ impl Recorder {
             ffmpeg: None,
             dead: false,
             gpu_q,
+            bits8,
             curve: (look.is_none() && curve8 && format.bits() > 8).then(|| (crate::curve::encode_table(format.bits()), Vec::new())),
             look,
             gpu,
@@ -130,6 +140,14 @@ impl Recorder {
             }
             Err(TrySendError::Full(f) | TrySendError::Disconnected(f)) => {
                 self.stats.dropped.fetch_add(1, Relaxed);
+                if !self.stats.overflow.swap(true, Relaxed) {
+                    let msg = format!(
+                        "a kódoló nem győzi a tempót (a sor betelt, {} kép várt): a felvétel leállt. Gyorsabb kódoló, kisebb kép vagy fps kell.",
+                        self.stats.queued.load(Relaxed) - self.stats.written.load(Relaxed)
+                    );
+                    eprintln!("recording error: {msg}");
+                    self.stats.error.lock().unwrap().get_or_insert(msg);
+                }
                 pool.put(f.data);
             }
         }
@@ -158,6 +176,8 @@ struct Writer {
     video_path: PathBuf,
     encoder_id: String,
     gpu_q: u32,
+    /// Corrected recording in 8 bit (NV12) instead of P010.
+    bits8: bool,
     requested: PixelFormat,
     fps: f64,
     ffmpeg: Option<(Child, ChildStdin)>,
@@ -219,7 +239,7 @@ impl Writer {
         }
         if let Some(gpu) = &self.gpu {
             if self.conv.is_none() {
-                self.conv = Some(Converter::new(gpu.clone(), f).ok_or_else(|| format!("{} kép nem alakítható", f.format.name()))?);
+                self.conv = Some(Converter::new(gpu.clone(), f, self.bits8).ok_or_else(|| format!("{} kép nem alakítható", f.format.name()))?);
             }
             if self.ffmpeg.is_none() {
                 self.ffmpeg = Some(self.spawn_ffmpeg(f)?);
@@ -373,7 +393,8 @@ impl Writer {
     }
 
     /// ffmpeg for the corrected picture: P010 in (10-bit 4:2:0, BT.709,
-    /// full range, sRGB curve), tagged `LOOK=corrected`.
+    /// full range, sRGB curve), or NV12 (the same in 8 bit) for encoders
+    /// without 10 bit; tagged `LOOK=corrected`.
     fn spawn_corrected(&self, f: &Frame, (w, h): (u32, u32)) -> Result<(Child, ChildStdin), String> {
         let encoder: &Profile = encoder::resolve_corrected(&self.encoder_id)?;
         *self.stats.encoder.lock().unwrap() = Some(encoder.label);
@@ -381,17 +402,17 @@ impl Writer {
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin"])
             // The colour tags on the input: as output options ffmpeg would
             // insert a software conversion (~3 cores at 1072×1074, 120 fps).
-            .args(["-f", "rawvideo", "-pix_fmt", "p010le", "-color_range", "pc", "-colorspace", "bt709"])
+            .args(["-f", "rawvideo", "-pix_fmt", if self.bits8 { "nv12" } else { "p010le" }, "-color_range", "pc", "-colorspace", "bt709"])
             .args(["-color_primaries", "bt709", "-color_trc", "iec61966-2-1"])
             .args(["-video_size", &format!("{w}x{h}"), "-framerate", &format!("{}", self.fps), "-i", "pipe:0"]);
-        if encoder.hardware {
+        if encoder.hardware && !self.bits8 {
             cmd.args(["-profile:v", "main10"]);
         }
         let mut child = cmd
             .args(encoder.args.iter().enumerate().map(|(i, a)| {
                 if i > 0 && encoder.args[i - 1] == "-q" { self.gpu_q.to_string() } else { a.to_string() }
             }))
-            .args(["-metadata:s:v:0", &format!("LOOK={}", gpu_view::LOOK_TAG)])
+            .args(["-metadata:s:v:0", &format!("LOOK={}", if self.bits8 { gpu_view::LOOK_TAG_8 } else { gpu_view::LOOK_TAG })])
             .args(["-metadata:s:v:0", &format!("SOURCE_FORMAT={}", f.format.name())])
             .arg("-y")
             .arg(&self.video_path)

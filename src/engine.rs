@@ -170,6 +170,13 @@ impl Engine {
     /// or sends no frames, reopens it once a second, and returns a message
     /// when something changed. A recording keeps running meanwhile.
     pub fn poll(&mut self) -> Option<String> {
+        // The encoder cannot keep up: stop rather than lose frames.
+        let overflow = self.shared.recorder.lock().unwrap().as_ref().is_some_and(|r| r.stats.overflow.load(Relaxed));
+        if overflow {
+            let msg = self.shared.recorder.lock().unwrap().as_ref().and_then(|r| r.stats.error.lock().unwrap().clone());
+            self.stop_recording();
+            return msg.map(|m| format!("Felvételi hiba: {m}"));
+        }
         if self.lost.is_none() {
             let s = self.scenario.as_ref()?;
             let n = self.shared.stats.received.load(Relaxed);

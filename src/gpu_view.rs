@@ -28,6 +28,8 @@ use std::time::Instant;
 
 /// Stream tag value (`LOOK` tag) of a corrected recording.
 pub const LOOK_TAG: &str = "corrected p010 bt709 full";
+/// The same in 8 bit (NV12), for encoders without 10 bit.
+pub const LOOK_TAG_8: &str = "corrected nv12 bt709 full";
 
 /// Entries of the 1D table.
 pub const N1: usize = 4096;
@@ -474,6 +476,7 @@ fn display_luma(p: vec2<i32>) -> f32 {
 // Recording: BT.709 full range, 10 bit in the high bits of 16 (P010).
 fn luma(c: vec3<f32>) -> f32 { return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)); }
 fn p010(v: f32) -> u32 { return u32(round(clamp(v, 0.0, 1.0) * 1023.0)) << 6u; }
+fn p8(v: f32) -> u32 { return u32(round(clamp(v, 0.0, 1.0) * 255.0)); }
 
 @fragment fn fs_y(v: VOut) -> @location(0) vec4<u32> {
     return vec4<u32>(p010(luma(graded(vec2<i32>(v.pos.xy)))), 0u, 0u, 1u);
@@ -485,6 +488,18 @@ fn p010(v: f32) -> u32 { return u32(round(clamp(v, 0.0, 1.0) * 1023.0)) << 6u; }
     let c = (graded(o) + graded(o + vec2<i32>(1, 0)) + graded(o + vec2<i32>(0, 1)) + graded(o + vec2<i32>(1, 1))) / 4.0;
     let y = luma(c);
     return vec4<u32>(p010((c.b - y) / 1.8556 + 0.5), p010((c.r - y) / 1.5748 + 0.5), 0u, 1u);
+}
+
+// The same in 8 bit (NV12).
+@fragment fn fs_y8(v: VOut) -> @location(0) vec4<u32> {
+    return vec4<u32>(p8(luma(graded(vec2<i32>(v.pos.xy)))), 0u, 0u, 1u);
+}
+
+@fragment fn fs_uv8(v: VOut) -> @location(0) vec4<u32> {
+    let o = vec2<i32>(v.pos.xy) * 2;
+    let c = (graded(o) + graded(o + vec2<i32>(1, 0)) + graded(o + vec2<i32>(0, 1)) + graded(o + vec2<i32>(1, 1))) / 4.0;
+    let y = luma(c);
+    return vec4<u32>(p8((c.b - y) / 1.8556 + 0.5), p8((c.r - y) / 1.5748 + 0.5), 0u, 1u);
 }
 "#;
 
@@ -533,6 +548,9 @@ pub struct Gpu {
     /// Recording: luma (R16Uint) and chroma (Rg16Uint) targets.
     rec_y: wgpu::RenderPipeline,
     rec_uv: wgpu::RenderPipeline,
+    /// The same in 8 bit: R8Uint and Rg8Uint (NV12).
+    rec_y8: wgpu::RenderPipeline,
+    rec_uv8: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     srgb: bool,
 }
@@ -578,13 +596,15 @@ impl Gpu {
         let pipeline = pipe("fs", target);
         let rec_y = pipe("fs_y", wgpu::TextureFormat::R16Uint);
         let rec_uv = pipe("fs_uv", wgpu::TextureFormat::Rg16Uint);
+        let rec_y8 = pipe("fs_y8", wgpu::TextureFormat::R8Uint);
+        let rec_uv8 = pipe("fs_uv8", wgpu::TextureFormat::Rg8Uint);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("cube"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        Arc::new(Gpu { device, queue, layout, pipeline, rec_y, rec_uv, sampler, srgb: target.is_srgb() })
+        Arc::new(Gpu { device, queue, layout, pipeline, rec_y, rec_uv, rec_y8, rec_uv8, sampler, srgb: target.is_srgb() })
     }
 
     /// A GPU of its own, without a window (recording, command line).
@@ -819,7 +839,8 @@ impl Picture {
 const SLOTS: usize = 4;
 
 /// Recording: every frame through the same shader as the live view, out as
-/// P010 (10-bit 4:2:0, BT.709 full range) for the encoder. Frames are
+/// P010 (10-bit 4:2:0, BT.709 full range) for the encoder, or NV12 (the
+/// same in 8 bit) for encoders without 10 bit. Frames are
 /// pipelined: up to `SLOTS` on the GPU, read back in order.
 pub struct Converter {
     pic: Picture,
@@ -829,13 +850,15 @@ pub struct Converter {
     slots: Vec<wgpu::Buffer>,
     pending: VecDeque<(usize, wgpu::SubmissionIndex)>,
     next: usize,
-    /// One frame of P010, rows without padding.
+    /// NV12 instead of P010.
+    bits8: bool,
+    /// One frame of P010 (NV12), rows without padding.
     out: Vec<u8>,
 }
 
 impl Converter {
     /// Size and kind from the first frame; `None` if it cannot be shown.
-    pub fn new(gpu: Arc<Gpu>, f: &Frame) -> Option<Converter> {
+    pub fn new(gpu: Arc<Gpu>, f: &Frame, bits8: bool) -> Option<Converter> {
         let src = Source::from_frame(f)?;
         let (w, h) = (src.width, src.height);
         let pic = Picture::new(gpu.clone(), &src);
@@ -851,9 +874,14 @@ impl Converter {
                 view_formats: &[],
             })
         };
-        let y = target("y", w, h, wgpu::TextureFormat::R16Uint);
-        let uv = target("uv", w.div_ceil(2), h.div_ceil(2), wgpu::TextureFormat::Rg16Uint);
-        let (yr, uvr) = Converter::rows(w);
+        let (yf, uvf) = if bits8 {
+            (wgpu::TextureFormat::R8Uint, wgpu::TextureFormat::Rg8Uint)
+        } else {
+            (wgpu::TextureFormat::R16Uint, wgpu::TextureFormat::Rg16Uint)
+        };
+        let y = target("y", w, h, yf);
+        let uv = target("uv", w.div_ceil(2), h.div_ceil(2), uvf);
+        let (yr, uvr) = Converter::rows(w, bits8);
         let size = (yr * h + uvr * h.div_ceil(2)) as u64;
         let slots = (0..SLOTS)
             .map(|_| {
@@ -865,13 +893,19 @@ impl Converter {
                 })
             })
             .collect();
-        Some(Converter { pic, y, uv, slots, pending: VecDeque::new(), next: 0, out: Vec::new() })
+        Some(Converter { pic, y, uv, slots, pending: VecDeque::new(), next: 0, bits8, out: Vec::new() })
     }
 
     /// Bytes per row of luma and chroma in the readback buffer (aligned).
-    fn rows(w: u32) -> (u32, u32) {
+    fn rows(w: u32, bits8: bool) -> (u32, u32) {
         let a = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        ((w * 2).next_multiple_of(a), (w.div_ceil(2) * 4).next_multiple_of(a))
+        let b = if bits8 { 1 } else { 2 };
+        ((w * b).next_multiple_of(a), (w.div_ceil(2) * 2 * b).next_multiple_of(a))
+    }
+
+    /// Bytes per sample: 1 (NV12) or 2 (P010).
+    fn sample(&self) -> usize {
+        if self.bits8 { 1 } else { 2 }
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -896,7 +930,8 @@ impl Converter {
         let bytes: Vec<u8> = call.data.iter().flat_map(|v| v.to_le_bytes()).collect();
         g.queue.write_buffer(&self.pic.uniform[0], 0, &bytes);
         let mut enc = g.device.create_command_encoder(&Default::default());
-        for (target, pipeline) in [(&self.y, &g.rec_y), (&self.uv, &g.rec_uv)] {
+        let (py, puv) = if self.bits8 { (&g.rec_y8, &g.rec_uv8) } else { (&g.rec_y, &g.rec_uv) };
+        for (target, pipeline) in [(&self.y, py), (&self.uv, puv)] {
             let view = target.create_view(&Default::default());
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -912,7 +947,7 @@ impl Converter {
             pass.draw(0..3, 0..1);
         }
         let (w, h) = self.pic.size;
-        let (yr, uvr) = Converter::rows(w);
+        let (yr, uvr) = Converter::rows(w, self.bits8);
         let buf = &self.slots[self.next];
         let copy = |enc: &mut wgpu::CommandEncoder, t: &wgpu::Texture, offset: u64, row: u32| {
             enc.copy_texture_to_buffer(
@@ -939,8 +974,9 @@ impl Converter {
             return Some(Err(format!("GPU: {e}")));
         }
         let (w, h) = self.pic.size;
-        let (yr, uvr) = Converter::rows(w);
+        let (yr, uvr) = Converter::rows(w, self.bits8);
         let buf = &self.slots[slot];
+        let sample = self.sample();
         self.out.clear();
         {
             let data = match buf.slice(..).get_mapped_range() {
@@ -948,11 +984,11 @@ impl Converter {
                 Err(e) => return Some(Err(format!("GPU: {e:?}"))),
             };
             for r in 0..h as usize {
-                self.out.extend_from_slice(&data[r * yr as usize..][..w as usize * 2]);
+                self.out.extend_from_slice(&data[r * yr as usize..][..w as usize * sample]);
             }
             let base = (yr * h) as usize;
             for r in 0..h.div_ceil(2) as usize {
-                self.out.extend_from_slice(&data[base + r * uvr as usize..][..w.div_ceil(2) as usize * 4]);
+                self.out.extend_from_slice(&data[base + r * uvr as usize..][..w.div_ceil(2) as usize * 2 * sample]);
             }
         }
         buf.unmap();
@@ -1206,7 +1242,7 @@ mod tests {
             let src = flat_bayer(w, h, v);
             Frame { id, timestamp_ns: 0, width: w, height: h, format: crate::frame::PixelFormat::BayerRG12, data: src.data.into_owned() }
         };
-        let mut c = Converter::new(g, &frame([0; 3], 0)).unwrap();
+        let mut c = Converter::new(g, &frame([0; 3], 0), false).unwrap();
         let t = Arc::new(table(&View::default(), None, None, false));
         let colours: Vec<[u16; 3]> = (0..10).map(|i| [400 * i, 2000, 4095 - 400 * i]).collect();
         let mut out = Vec::new();
@@ -1230,6 +1266,42 @@ mod tests {
             let uv = (w * h) as usize;
             assert!((word(0) - y).abs() < 1.5 / 1023.0, "Y {} vs {y}", word(0));
             assert!((word(uv) - cb).abs() < 1.5 / 1023.0 && (word(uv + 1) - cr).abs() < 1.5 / 1023.0, "{} {} vs {cb} {cr}", word(uv), word(uv + 1));
+        }
+    }
+
+    /// The same in 8 bit (NV12): the same colour, one byte per sample.
+    #[test]
+    fn gpu_converter_nv12() {
+        let Some(g) = gpu() else { return };
+        let (w, h) = (16u32, 12u32);
+        let frame = |v: [u16; 3], id| {
+            let src = flat_bayer(w, h, v);
+            Frame { id, timestamp_ns: 0, width: w, height: h, format: crate::frame::PixelFormat::BayerRG12, data: src.data.into_owned() }
+        };
+        let mut c = Converter::new(g, &frame([0; 3], 0), true).unwrap();
+        let t = Arc::new(table(&View::default(), None, None, false));
+        let colours: Vec<[u16; 3]> = (0..6).map(|i| [600 * i, 2000, 4095 - 600 * i]).collect();
+        let mut out = Vec::new();
+        for (i, v) in colours.iter().enumerate() {
+            if c.full() {
+                out.push(c.take().unwrap().unwrap().to_vec());
+            }
+            c.submit(&frame(*v, i as u64), &t, None).unwrap();
+        }
+        while let Some(r) = c.take() {
+            out.push(r.unwrap().to_vec());
+        }
+        assert_eq!(out.len(), colours.len());
+        for (v, o) in colours.iter().zip(&out) {
+            assert_eq!(o.len(), (w * h + w * h / 2) as usize);
+            let [r, gg, b] = v.map(|x| x as f32 / 4095.0);
+            let y = 0.2126 * r + 0.7152 * gg + 0.0722 * b;
+            let cb = (b - y) / 1.8556 + 0.5;
+            let cr = (r - y) / 1.5748 + 0.5;
+            let uv = (w * h) as usize;
+            let at = |i: usize| o[i] as f32 / 255.0;
+            assert!((at(0) - y).abs() < 1.5 / 255.0, "Y {} vs {y}", at(0));
+            assert!((at(uv) - cb).abs() < 1.5 / 255.0 && (at(uv + 1) - cr).abs() < 1.5 / 255.0, "{} {} vs {cb} {cr}", at(uv), at(uv + 1));
         }
     }
 
