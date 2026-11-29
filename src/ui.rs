@@ -656,6 +656,7 @@ impl App {
         }
         let Some(frame) = self.engine.take_preview() else { return };
         self.frame_size = (frame.width, frame.height);
+        let (frame_id, frame_ts) = (frame.id, frame.timestamp_ns);
         if let Some(s) = &self.engine.scenario {
             self.frame_pos = (s.camera.offset_x, s.camera.offset_y);
         }
@@ -705,8 +706,13 @@ impl App {
             }
             self.focus.add(v);
         }
-        if view.face {
-            self.face.get_or_insert_with(crate::face::Worker::start).offer(&src, &table);
+        if view.face || face_mask(&view) || stabilise(&view) {
+            // While recording (not paused) the measures go next to it.
+            let log = self.recording.as_ref().filter(|r| view.face && r.paused_since.is_none()).map(|r| crate::face::log_path(std::path::Path::new(&r.info.video)));
+            self.face.get_or_insert_with(crate::face::Worker::start).offer(&src, &table, frame_id, frame_ts, log.as_deref());
+        } else if let Some(w) = self.face.take() {
+            // Switched off: the measures file is closed, the thread stops.
+            w.finish();
         }
         if self.scopes_on {
             if !self.scope_grade.as_ref().is_some_and(|g| g.same(&table, cube.as_ref())) {
@@ -769,10 +775,16 @@ impl App {
             }
             return false;
         }
-        let want = live_magnify::Want { methods, original: view.live_original, gain: view.live_gain, scale: view.live_scale };
+        let want = live_magnify::Want { methods, original: view.live_original, gain: view.live_gain, scale: view.live_scale, face_mask: face_mask(view), stabilise: stabilise(view) };
         let Some(gpu) = self.gpu.clone() else { return false };
         let m = self.mag.get_or_insert_with(|| live_magnify::Magnifier::new(gpu, self.engine.pool()));
         m.set(Some(want));
+        if (face_mask(view) || stabilise(view))
+            && let Some(w) = &self.face
+        {
+            let sh = w.shared.lock().unwrap();
+            m.set_face(sh.done, sh.face.clone());
+        }
         if !self.mag_on {
             self.engine.set_tap(Some(m.tap()));
             self.mag_on = true;
@@ -1026,6 +1038,8 @@ impl App {
                 live_gain: v.live_gain,
                 live_original: v.live_original,
                 live_scale: v.live_scale,
+                live_face_mask: v.live_face_mask,
+                live_stabilise: v.live_stabilise,
                 ..View::default()
             };
         }
@@ -1059,6 +1073,14 @@ impl App {
                 ui.end_row();
             });
             ui.checkbox(&mut v.live_original, "Az eredeti kép is (első panel)");
+            if colour_band(v) {
+                ui.checkbox(&mut v.live_face_mask, "Színnagyítás csak az arc bőrén").on_hover_text(
+                    "Az archáló pontjaiból: az arc körvonalán belül, a szemek, a szemöldök és az ajkak nélkül, és ezen belül is csak ott, ahol a szín bőrszín (a haj, a szakáll, a szemüveg és az árnyék így kimarad). A bőrszínű háttér nem kerül bele. Ha nincs arc a képen, nincs színnagyítás. Az arckövetést elindítja (a pontokat csak az „Arc, szem, száj” kártyán bekapcsolva rajzolja).",
+                );
+            }
+            ui.checkbox(&mut v.live_stabilise, "Fejstabilizálás").on_hover_text(
+                "Az archáló a fej helyzetét (közép, forgás, méret) adja, és a nagyítás előtt minden kép oda forgatódik és tolódik vissza, ahol a fej a bekapcsoláskor volt. A helyzet a legalsó sávhatár negyedénél lassabban követ: a lassú elmozdulás és sodródás kimarad, a sávba nem kerül zaj; a gyors fejmozgás megmarad. Újra bekapcsolva a fej mostani helyzetét tartja. Elindítja az arckövetést.",
+            );
             let status = self.mag.as_ref().map(|m| m.status()).unwrap_or_default();
             if !status.is_empty() {
                 ui.small(status);
@@ -1640,8 +1662,14 @@ impl App {
                     ui.label("Száj").on_hover_text("Az ajkak belső távolsága a száj szélességéhez.");
                     ui.label(format!("{:.2}", f.mouth));
                     ui.end_row();
+                    ui.label("Pislogás").on_hover_text("Csukott a szem, ha a két szem átlagos nyitottsága a nyitott szint 55%-a alá esik, újra nyitott 75% fölött. A nyitott szint lassan követi a szemet. Az élőkép képeiből (legfeljebb 25/s), így a nagyon rövid pislogás kimaradhat.");
+                    ui.label(format!("{}{} · {}/perc", sh.blinks.count, if sh.blinks.closed { " · csukva" } else { "" }, sh.blinks.per_minute()));
+                    ui.end_row();
                     ui.label("Fejdőlés");
                     ui.label(format!("{:+.1}°", f.roll));
+                    ui.end_row();
+                    ui.label("Fordulás / bólintás").on_hover_text("Közelítő érték a háló mélységéből: fordulás (+ = a kép jobb oldala felé) az arc két széle, bólintás (+ = áll lefelé) a homlok és az áll között.");
+                    ui.label(format!("{:+.0}° / {:+.0}°", f.yaw, f.pitch));
                     ui.end_row();
                     ui.label("Arc");
                     ui.label(format!("{:.0} px · {:.0}%", f.roi.size / 1.5, f.score * 100.0));
@@ -1656,6 +1684,14 @@ impl App {
         let det = t.detect.map_or(String::new(), |d| format!(" · arckereső {d:.0} ms"));
         ui.small(format!("GPU: archáló {:.1} ms{det} · összesen {:.0} ms · {} kép, {} kihagyva", t.mesh, t.total, sh.done, sh.skipped))
             .on_hover_text("Ha a követés lassabb az élőképnél, a közbülső képeket kihagyja. A felvételt nem érinti.");
+        match &sh.log {
+            Some((p, n)) => {
+                ui.small(format!("Mérések: {} · {n} sor", p.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())));
+            }
+            None => {
+                ui.small("Felvétel közben a mérések a felvétel mellé kerülnek (<név>.face.csv).").on_hover_text(crate::face::HEADER);
+            }
+        }
     }
 
     /// Scenario picker and the settings window's cog.
@@ -1852,6 +1888,10 @@ impl App {
                 self.export_result.remove(&v);
                 self.rec.queue.push_back((v, export));
             }
+            Some(CardAction::Face(v)) => {
+                self.export_result.remove(&v);
+                self.rec.queue.push_back((v, recordings::ExportSettings { method: "face".into(), ..Default::default() }));
+            }
             Some(CardAction::Delete(v)) => {
                 if self.rec.viewer.as_ref().is_some_and(|x| x.path == v) {
                     self.rec.viewer = None;
@@ -1929,6 +1969,18 @@ impl App {
             let b = egui::Button::new(egui::RichText::new("⇪ Export").strong().color(egui::Color32::WHITE)).fill(BLUE).min_size(egui::vec2(84.0, 26.0));
             if ui.add_enabled(export.method != "magnify" && video.exists(), b).on_hover_text(export_label(&export)).clicked() {
                 *action = Some(CardAction::Export(video.clone()));
+            }
+            let measured = crate::face::log_path(video).exists();
+            if ui
+                .add_enabled(video.exists(), egui::Button::new("Arcmérés").min_size(egui::vec2(60.0, 26.0)))
+                .on_hover_text(format!(
+                    "Az arc, a szemek és a száj mérése a felvétel minden képkockáján (a felvétel közbeni mérés csak kb. 25 képet mér másodpercenként), a pislogásokkal: {}.{}",
+                    file_name(&crate::face::log_path(video).display().to_string()),
+                    if measured { " A meglévő mérések helyére kerül." } else { "" }
+                ))
+                .clicked()
+            {
+                *action = Some(CardAction::Face(video.clone()));
             }
             if self.rec.confirm_delete.as_ref() == Some(video) {
                 if ui.button(egui::RichText::new("Végleg törlöm").color(RED)).clicked() {
@@ -3638,6 +3690,8 @@ enum CardAction {
     Play(PathBuf),
     Close,
     Export(PathBuf),
+    /// Face measures of every frame.
+    Face(PathBuf),
     Delete(PathBuf),
 }
 
@@ -4152,6 +4206,21 @@ fn show_pic(picture: &mut Option<gpu_view::Picture>, gpu: Option<&std::sync::Arc
     let p = picture.get_or_insert_with(|| gpu_view::Picture::new(gpu.clone(), &pic.src));
     p.upload(&pic.src);
     p.set_look(&pic.table, None);
+}
+
+/// A colour band among the live magnification's.
+fn colour_band(v: &View) -> bool {
+    LIVE_MAGNIFY.iter().any(|e| e.2 == 2 && v.live_magnify.iter().any(|id| id == e.0))
+}
+
+/// The live colour magnification wants the face tracker's skin.
+fn face_mask(v: &View) -> bool {
+    v.live_face_mask && colour_band(v)
+}
+
+/// The live magnification wants the head held still.
+fn stabilise(v: &View) -> bool {
+    v.live_stabilise && !v.live_magnify.is_empty()
 }
 
 /// The face mesh on the live view: outlines of the face, brows, eyes and

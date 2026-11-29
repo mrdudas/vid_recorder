@@ -8,7 +8,7 @@
 //! Only on the screen and in a worker thread of its own, fed with the live
 //! view's frames (at most 25 a second); the recording does not wait for it.
 
-use crate::gpu_view::{Gpu, Source};
+use crate::gpu_view::{Gpu, Kind, Source};
 use crate::nn::{Model, Net};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -66,6 +66,11 @@ pub struct Face {
     pub mouth: f32,
     /// Head roll in degrees (the eye line against the horizontal).
     pub roll: f32,
+    /// Head turn (yaw, + = towards the picture's right) and nod (pitch,
+    /// + = chin down), degrees, approximate: from the mesh's depth across
+    /// the cheeks (234–454) and from forehead to chin (10–152).
+    pub yaw: f32,
+    pub pitch: f32,
 }
 
 /// Timings of the last frame, ms.
@@ -166,41 +171,79 @@ impl Look<'_> {
         t[i] + (t[j] - t[i]) * (f - i as f32)
     }
 
-    /// Display colour at a picture position (pixels, centres at +0.5).
-    fn at(&self, x: f32, y: f32) -> [f32; 3] {
-        let (w, h) = (self.src.width as usize, self.src.height as usize);
-        let (x, y) = ((x - 0.5).clamp(0.0, (w - 2) as f32), (y - 0.5).clamp(0.0, (h - 2) as f32));
-        let (x0, y0) = (x as usize, y as usize);
-        let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-        let (a, b, c, d) = (self.src.rgb(x0, y0), self.src.rgb(x0 + 1, y0), self.src.rgb(x0, y0 + 1), self.src.rgb(x0 + 1, y0 + 1));
-        std::array::from_fn(|k| {
-            let v = (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy;
-            self.lookup(k, v)
-        })
-    }
-
-    /// An n×n tensor of the rotated square `roi`, `taps`² samples per
-    /// output pixel; `lo..hi` the value range.
-    fn crop(&self, roi: &Roi, n: usize, taps: usize, lo: f32, hi: f32) -> Vec<f32> {
-        use rayon::prelude::*;
+    /// An n×n tensor of the rotated square `roi`; `lo..hi` the value range.
+    ///
+    /// First the display colours of the square's bounding box, once, at a
+    /// step of at least half an output pixel (Bayer: 2×2 cells, box
+    /// averaged further when the face is large), then bilinear samples of
+    /// that. On this thread only: spread over every core (rayon) the
+    /// bursts starved the camera reading (16 frames lost in 30 s at
+    /// 120 fps).
+    fn crop(&self, roi: &Roi, n: usize, lo: f32, hi: f32) -> Vec<f32> {
+        let src = self.src;
+        let (w, h) = (src.width as usize, src.height as usize);
+        let cell = if src.kind == Kind::Bayer { 2 } else { 1 };
+        let box_ = ((roi.size / (2 * n * cell) as f32) as usize).max(1);
+        let step = cell * box_;
+        // Bounding box of the square, on the step's grid, inside the picture.
+        let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(u, v)| roi.to_image(u, v));
+        let fit = |v: f32, len: usize| ((v.max(0.0) as usize).min(len) / step) * step;
+        let x0 = fit(corners.iter().map(|c| c.0).fold(f32::MAX, f32::min), w);
+        let y0 = fit(corners.iter().map(|c| c.1).fold(f32::MAX, f32::min), h);
+        let x1 = fit(corners.iter().map(|c| c.0).fold(f32::MIN, f32::max) + step as f32, w);
+        let y1 = fit(corners.iter().map(|c| c.1).fold(f32::MIN, f32::max) + step as f32, h);
+        let (pw, ph) = ((x1 - x0) / step, (y1 - y0) / step);
         let mut out = vec![0f32; n * n * 3];
-        out.par_chunks_mut(n * 3).enumerate().for_each(|(v, row)| {
+        if pw < 2 || ph < 2 {
+            return out;
+        }
+        // The display picture of the box: mean of the linear colours, then
+        // the table.
+        let mut pic = vec![[0f32; 3]; pw * ph];
+        let k = 1.0 / (box_ * box_) as f32;
+        for (j, row) in pic.chunks_mut(pw).enumerate() {
+            for (i, p) in row.iter_mut().enumerate() {
+                let (bx, by) = (x0 + i * step, y0 + j * step);
+                let mut s = [0f32; 3];
+                for dy in 0..box_ {
+                    for dx in 0..box_ {
+                        let c = src.rgb(bx + dx * cell, by + dy * cell);
+                        (0..3).for_each(|q| s[q] += c[q]);
+                    }
+                }
+                *p = std::array::from_fn(|q| self.lookup(q, s[q] * k));
+            }
+        }
+        // Bilinear samples; outside the picture black.
+        let at = |x: f32, y: f32| -> [f32; 3] {
+            if x < 0.0 || y < 0.0 || x >= w as f32 || y >= h as f32 {
+                return [0.0; 3];
+            }
+            let (fx, fy) = (((x - x0 as f32) / step as f32 - 0.5).clamp(0.0, (pw - 1) as f32 - 1e-3), ((y - y0 as f32) / step as f32 - 0.5).clamp(0.0, (ph - 1) as f32 - 1e-3));
+            let (i, j) = (fx as usize, fy as usize);
+            let (tx, ty) = (fx - i as f32, fy - j as f32);
+            let (a, b, c, d) = (pic[j * pw + i], pic[j * pw + i + 1], pic[(j + 1) * pw + i], pic[(j + 1) * pw + i + 1]);
+            std::array::from_fn(|q| (a[q] * (1.0 - tx) + b[q] * tx) * (1.0 - ty) + (c[q] * (1.0 - tx) + d[q] * tx) * ty)
+        };
+        // Enough samples per output pixel to see every box pixel.
+        let taps = ((roi.size / (step * n) as f32).ceil() as usize).clamp(1, 3);
+        let scale = (hi - lo) / (taps * taps) as f32;
+        for (v, row) in out.chunks_mut(n * 3).enumerate() {
             for u in 0..n {
                 let mut s = [0f32; 3];
                 for ty in 0..taps {
                     for tx in 0..taps {
                         let (fu, fv) = ((u as f32 + (tx as f32 + 0.5) / taps as f32) / n as f32, (v as f32 + (ty as f32 + 0.5) / taps as f32) / n as f32);
                         let (x, y) = roi.to_image(fu, fv);
-                        let inside = x >= 0.0 && y >= 0.0 && x < self.src.width as f32 && y < self.src.height as f32;
-                        let p = if inside { self.at(x, y) } else { [0.0; 3] };
-                        (0..3).for_each(|k| s[k] += p[k]);
+                        let p = at(x, y);
+                        (0..3).for_each(|q| s[q] += p[q]);
                     }
                 }
-                for k in 0..3 {
-                    row[u * 3 + k] = lo + (hi - lo) * s[k] / (taps * taps) as f32;
+                for q in 0..3 {
+                    row[u * 3 + q] = lo + s[q] * scale;
                 }
             }
-        });
+        }
         out
     }
 }
@@ -245,8 +288,7 @@ impl Tracker {
         if self.roi.is_none() {
             let side = w.max(h);
             let whole = Roi { cx: w / 2.0, cy: h / 2.0, size: side, angle: 0.0 };
-            let taps = ((side / 128.0 / 2.0).ceil() as usize).clamp(1, 4);
-            let input = look.crop(&whole, 128, taps, -1.0, 1.0);
+            let input = look.crop(&whole, 128, -1.0, 1.0);
             let t1 = Instant::now();
             let out = self.det.run(&input)?;
             timing.detect = Some(t1.elapsed().as_secs_f32() * 1000.0);
@@ -262,8 +304,7 @@ impl Tracker {
             return Ok((None, timing));
         };
         let t2 = Instant::now();
-        let taps = ((roi.size / 256.0).ceil() as usize).clamp(1, 3);
-        let input = look.crop(&roi, 256, taps, 0.0, 1.0);
+        let input = look.crop(&roi, 256, 0.0, 1.0);
         timing.prep = (t2.elapsed().as_secs_f32()) * 1000.0;
         let t3 = Instant::now();
         let out = self.mesh.run(&input)?;
@@ -290,15 +331,67 @@ impl Tracker {
             (min.0, min.1, max.0, max.1) = (min.0.min(p[0]), min.1.min(p[1]), max.0.max(p[0]), max.1.max(p[1]));
         }
         let xy = |i: usize| (points[i][0], points[i][1]);
-        self.roi = Some(roi_of(xy(33), xy(263), min, max));
-        let face = Face { eyes: [openness(&points, 159, 145, 33, 133), openness(&points, 386, 374, 362, 263)], mouth: openness(&points, 13, 14, 78, 308), roll: (points[263][1] - points[33][1]).atan2(points[263][0] - points[33][0]).to_degrees(), points, score, roi, width: src.width, height: src.height };
+        // Turned by the face's midline (forehead -> chin), not the eye
+        // corners: with the head turned away (yaw ~35°) the far eye's corner
+        // moves with the crop, and the turn fed back grew frame by frame
+        // until the face was lost (eye openness jumping 0.16 <-> 0.40, a
+        // "blink" every few frames at 120 fps).
+        let mut next = roi_of(xy(33), xy(263), min, max);
+        next.angle = -(xy(152).0 - xy(10).0).atan2(xy(152).1 - xy(10).1);
+        self.roi = Some(next);
+        let face = Face { eyes: [openness(&points, 159, 145, 33, 133), openness(&points, 386, 374, 362, 263)], mouth: openness(&points, 13, 14, 78, 308), roll: (points[263][1] - points[33][1]).atan2(points[263][0] - points[33][0]).to_degrees(), yaw: tilt(&points, 234, 454), pitch: tilt(&points, 10, 152), points, score, roi, width: src.width, height: src.height };
         timing.total = t0.elapsed().as_secs_f32() * 1000.0;
         Ok((Some(face), timing))
     }
 }
 
+/// The face's skin for the colour magnification, `w`×`h` with `step`
+/// picture pixels per pixel: 1 inside the face oval, 0 on the eyes, brows
+/// and lips (each widened around its centre, for lashes and lip edges)
+/// and outside. The colour thresholds still take out hair, beard, glasses
+/// and shadow.
+pub fn skin_mask(face: &Face, w: usize, h: usize, step: f32) -> Vec<f32> {
+    let poly = |idx: &[usize], grow: f32| -> Vec<(f32, f32)> {
+        let n = idx.len() as f32;
+        let (cx, cy) = idx.iter().fold((0.0, 0.0), |a, &i| (a.0 + face.points[i][0] / n, a.1 + face.points[i][1] / n));
+        idx.iter().map(|&i| ((cx + (face.points[i][0] - cx) * grow) / step, (cy + (face.points[i][1] - cy) * grow) / step)).collect()
+    };
+    let oval = poly(&OVAL, 1.0);
+    let holes = [poly(&RIGHT_EYE, 1.4), poly(&LEFT_EYE, 1.4), poly(&RIGHT_BROW, 1.25), poly(&LEFT_BROW, 1.25), poly(&LIPS_OUTER, 1.15)];
+    let inside = |q: &[(f32, f32)], x: f32, y: f32| {
+        let mut c = false;
+        for i in 0..q.len() {
+            let (a, b) = (q[i], q[(i + 1) % q.len()]);
+            if (a.1 > y) != (b.1 > y) && x < a.0 + (y - a.1) / (b.1 - a.1) * (b.0 - a.0) {
+                c = !c;
+            }
+        }
+        c
+    };
+    let mut m = vec![0f32; w * h];
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in &oval {
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    let span = |a: f32, b: f32, n: usize| (a.max(0.0) as usize).min(n)..((b + 1.0).max(0.0) as usize).min(n);
+    for j in span(y0, y1, h) {
+        for i in span(x0, x1, w) {
+            let (x, y) = (i as f32 + 0.5, j as f32 + 0.5);
+            if inside(&oval, x, y) && !holes.iter().any(|q| inside(q, x, y)) {
+                m[j * w + i] = 1.0;
+            }
+        }
+    }
+    m
+}
+
 fn dist(p: &[[f32; 3]], a: usize, b: usize) -> f32 {
     ((p[a][0] - p[b][0]).powi(2) + (p[a][1] - p[b][1]).powi(2)).sqrt()
+}
+
+/// Angle of the line a→b out of the picture plane, degrees (+ = b nearer).
+fn tilt(p: &[[f32; 3]], a: usize, b: usize) -> f32 {
+    (p[a][2] - p[b][2]).atan2(dist(p, a, b)).to_degrees()
 }
 
 /// Gap between two points over the distance of two others.
@@ -308,22 +401,114 @@ fn openness(p: &[[f32; 3]], top: usize, bottom: usize, a: usize, b: usize) -> f3
 
 // ------------------------------------------------------------ worker
 
+/// Blinks from the mean eye openness: closed below 55% of the open level
+/// (a slowly following upper envelope), open again above 75%. A blink is a
+/// closing of at most `BLINK_MAX`, counted when the eyes open again
+/// (longer: eyes shut, looking down). Frames without a face leave the state
+/// as it is (the face comes and goes when looking down); a gap longer than
+/// `BLINK_MAX` starts afresh. Times in camera time, so any frame rate.
+#[derive(Default)]
+pub struct Blinks {
+    open: f32,
+    pub closed: bool,
+    pub count: u64,
+    /// When the eyes closed, and the last frame with a face (ns).
+    since: u64,
+    last: Option<u64>,
+    /// Camera timestamps (ns) of the blinks in the last minute.
+    recent: std::collections::VecDeque<u64>,
+}
+
+/// The longest blink, and the shortest (one wrong frame at 120 fps is
+/// not one) (ns).
+const BLINK_MAX: u64 = 500_000_000;
+const BLINK_MIN: u64 = 30_000_000;
+
+impl Blinks {
+    /// One frame (`None`: no face); `true` on the frame a blink ends.
+    pub fn step(&mut self, eyes: Option<f32>, ts: u64) -> bool {
+        while self.recent.front().is_some_and(|&t| ts.saturating_sub(t) > 60_000_000_000) {
+            self.recent.pop_front();
+        }
+        let Some(e) = eyes else {
+            if self.last.is_some_and(|t| ts.saturating_sub(t) > BLINK_MAX) {
+                (self.closed, self.last) = (false, None);
+            }
+            return false;
+        };
+        let dt = match self.last {
+            None => {
+                self.closed = false;
+                if self.open == 0.0 {
+                    self.open = e;
+                }
+                0.0
+            }
+            Some(t) => (ts.saturating_sub(t) as f32 * 1e-9).min(1.0),
+        };
+        self.last = Some(ts);
+        if !self.closed {
+            // Up fast, down slowly: the open level, not the mean.
+            let tau = if e > self.open { 0.11 } else { 4.0 };
+            self.open += (e - self.open) * (1.0 - (-dt / tau).exp());
+            if e < 0.55 * self.open {
+                (self.closed, self.since) = (true, ts);
+            }
+            return false;
+        }
+        if e > 0.75 * self.open {
+            self.closed = false;
+            if (BLINK_MIN..=BLINK_MAX).contains(&(ts - self.since)) {
+                self.count += 1;
+                self.recent.push_back(ts);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Blinks in the last minute.
+    pub fn per_minute(&self) -> usize {
+        self.recent.len()
+    }
+}
+
 /// What the worker shows the window.
 #[derive(Default)]
 pub struct Shared {
-    pub face: Option<Face>,
+    pub face: Option<Arc<Face>>,
     pub timing: Timing,
     pub error: Option<String>,
     /// Frames worked on, and frames passed by because it was busy.
     pub done: u64,
     pub skipped: u64,
+    pub blinks: Blinks,
+    /// The measures file being written and its rows so far.
+    pub log: Option<(std::path::PathBuf, u64)>,
 }
 
-type Job = (Source<'static>, Arc<Vec<f32>>);
+/// A frame to work on: picture, display table, camera frame id and
+/// timestamp, and the measures file to add it to (while recording).
+struct Job {
+    src: Source<'static>,
+    table: Arc<Vec<f32>>,
+    id: u64,
+    ts: u64,
+    log: Option<std::path::PathBuf>,
+}
+
+/// The measures file of a recording: `<recording>.face.csv`.
+pub fn log_path(video: &std::path::Path) -> std::path::PathBuf {
+    video.with_extension("face.csv")
+}
+
+/// Columns of the measures file.
+pub const HEADER: &str = "timestamp,frameID,face,eye_right,eye_left,mouth,roll,yaw,pitch,x,y,size,blink";
 
 /// The tracker in a thread of its own, on a GPU device of its own.
 pub struct Worker {
-    tx: SyncSender<Job>,
+    tx: Option<SyncSender<Job>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     pub shared: Arc<Mutex<Shared>>,
 }
 
@@ -332,20 +517,43 @@ impl Worker {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(1);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let sh = shared.clone();
-        std::thread::Builder::new().name("face".into()).spawn(move || run(rx, sh)).expect("thread");
-        Worker { tx, shared }
+        let thread = std::thread::Builder::new().name("face".into()).spawn(move || run(rx, sh)).expect("thread");
+        Worker { tx: Some(tx), thread: Some(thread), shared }
     }
 
-    /// Offer a frame; passed by if the tracker is still busy.
-    pub fn offer(&self, src: &Source, table: &Arc<Vec<f32>>) {
-        let job = (Source { width: src.width, height: src.height, kind: src.kind, max: src.max, wide: src.wide, data: std::borrow::Cow::Owned(src.data.to_vec()) }, table.clone());
-        if let Err(TrySendError::Full(_)) = self.tx.try_send(job) {
+    /// Offer a frame (camera frame `id`, timestamp `ts` in ns); passed by
+    /// if the tracker is still busy. With `log`, its measures are added to
+    /// that file.
+    pub fn offer(&self, src: &Source, table: &Arc<Vec<f32>>, id: u64, ts: u64, log: Option<&std::path::Path>) {
+        let src = Source { width: src.width, height: src.height, kind: src.kind, max: src.max, wide: src.wide, data: std::borrow::Cow::Owned(src.data.to_vec()) };
+        let job = Job { src, table: table.clone(), id, ts, log: log.map(|p| p.to_path_buf()) };
+        if let Some(Err(TrySendError::Full(_))) = self.tx.as_ref().map(|tx| tx.try_send(job)) {
             self.shared.lock().unwrap().skipped += 1;
+        }
+    }
+
+    /// Work through what is queued, close the measures file, stop.
+    pub fn finish(mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
         }
     }
 }
 
+/// One row of the measures file: camera timestamp and frame id, the face.
+pub fn row(ts: u64, id: u64, face: Option<&Face>, closed: bool) -> String {
+    match face {
+        Some(f) => format!(
+            "{},{},{:.3},{:.4},{:.4},{:.4},{:.2},{:.1},{:.1},{:.1},{:.1},{:.1},{}",
+            ts, id, f.score, f.eyes[0], f.eyes[1], f.mouth, f.roll, f.yaw, f.pitch, f.roi.cx, f.roi.cy, f.roi.size / 1.5, closed as u8
+        ),
+        None => format!("{ts},{id},0,,,,,,,,,,"),
+    }
+}
+
 fn run(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>) {
+    use std::io::Write;
     let tracker = Gpu::separate().and_then(Tracker::new);
     let mut tracker = match tracker {
         Ok(t) => t,
@@ -355,16 +563,57 @@ fn run(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>) {
         }
     };
     let mut size = (0, 0);
-    while let Ok((src, table)) = rx.recv() {
+    let mut file: Option<(std::path::PathBuf, std::io::BufWriter<std::fs::File>)> = None;
+    while let Ok(job) = rx.recv() {
+        let src = &job.src;
         if (src.width, src.height) != size {
             tracker.reset();
             size = (src.width, src.height);
         }
-        let r = tracker.track(&src, &table);
+        let r = tracker.track(src, &job.table);
+        // The measures file follows the job: opened, changed or closed.
+        if file.as_ref().map(|f| &f.0) != job.log.as_ref() {
+            file = None;
+            shared.lock().unwrap().log = None;
+            if let Some(p) = &job.log {
+                let opened = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|f| {
+                    let fresh = f.metadata()?.len() == 0;
+                    let mut w = std::io::BufWriter::new(f);
+                    if fresh {
+                        writeln!(w, "{HEADER}")?;
+                    }
+                    Ok(w)
+                });
+                match opened {
+                    Ok(w) => {
+                        file = Some((p.clone(), w));
+                        shared.lock().unwrap().log = Some((p.clone(), 0));
+                    }
+                    Err(e) => shared.lock().unwrap().error = Some(format!("{}: {e}", p.display())),
+                }
+            }
+        }
         let mut s = shared.lock().unwrap();
         match r {
             Ok((face, timing)) => {
-                (s.face, s.timing, s.error) = (face, timing, None);
+                s.blinks.step(face.as_ref().map(|f| (f.eyes[0] + f.eyes[1]) / 2.0), job.ts);
+                if let Some((_, w)) = file.as_mut() {
+                    let line = row(job.ts, job.id, face.as_ref(), s.blinks.closed);
+                    // Flushed at once: the file is complete whenever the
+                    // recording stops (25 short lines a second).
+                    match writeln!(w, "{line}").and_then(|()| w.flush()) {
+                        Ok(()) => {
+                            if let Some((_, n)) = s.log.as_mut() {
+                                *n += 1;
+                            }
+                        }
+                        Err(e) => s.error = Some(format!("arcmérések: {e}")),
+                    }
+                }
+                (s.face, s.timing) = (face.map(Arc::new), timing);
+                if !s.error.as_ref().is_some_and(|e| e.starts_with("arcmérések")) {
+                    s.error = None;
+                }
                 s.done += 1;
             }
             Err(e) => s.error = Some(e),
@@ -411,7 +660,7 @@ mod tests {
         let look = Look { src: &src, table: &table };
         let side = w.max(h) as f32;
         let whole = Roi { cx: w as f32 / 2.0, cy: h as f32 / 2.0, size: side, angle: 0.0 };
-        let out = t.det.run(&look.crop(&whole, 128, 2, -1.0, 1.0)).unwrap();
+        let out = t.det.run(&look.crop(&whole, 128, -1.0, 1.0)).unwrap();
         let d = decode(&out[0], &out[1], &t.anchors)[0];
         let (ex, ey) = (numbers("portrait_expected_detection.pbtxt", "x:"), numbers("portrait_expected_detection.pbtxt", "y:"));
         let mut worst = 0f32;
@@ -446,6 +695,52 @@ mod tests {
                 tm
             );
             assert!(mean < 0.005 && max < 0.02);
+            // The skin mask: cheeks, nose and forehead in; eyes, lips,
+            // brows and the background out.
+            let m = skin_mask(&face, w, h, 1.0);
+            let at = |i: usize| m[face.points[i][1] as usize * w + face.points[i][0] as usize];
+            for i in [50, 280, 1, 151, 4] {
+                assert_eq!(at(i), 1.0, "point {i} should be skin");
+            }
+            for i in [468, 473, 13, 14, 159, 386, 105, 334] {
+                assert_eq!(at(i), 0.0, "point {i} should not be skin");
+            }
+            assert_eq!((m[0], m[w * h - 1]), (0.0, 0.0));
+            let share = m.iter().sum::<f32>() / (w * h) as f32;
+            eprintln!("bőrmaszk: a kép {:.1}%-a", share * 100.0);
+        }
+    }
+
+    /// Open eyes with noise, three blinks of two frames each at 25 Hz, a
+    /// slow drift of the open level (head moving away): three blinks, no
+    /// more, and none while the face is gone.
+    #[test]
+    fn blinks_are_counted_once_each() {
+        // 25/s and 120/s: blinks of 2 frames (80 ms) at 200 and 700, a
+        // 1-frame one at 1200 (25/s frames), eyes shut 2 s at 300, no face
+        // 900-950 and, at 400-450, every other frame (looking down, eyes
+        // low): 3 blinks.
+        for per in [1u64, 5] {
+            let mut b = Blinks::default();
+            let mut n = 0;
+            for j in 0..1500 * per {
+                let i = j / per;
+                let open = 0.32 - 0.08 * (i as f32 / 1500.0);
+                let noise = 0.015 * ((j * 7919 % 13) as f32 / 6.0 - 1.0);
+                let shut = [200, 201, 700, 701, 1200].contains(&i) || (300..350).contains(&i);
+                let eyes = if (900..950).contains(&i) || ((400..450).contains(&i) && j % 2 == 0) {
+                    None
+                } else if shut {
+                    Some(0.05)
+                } else if (400..450).contains(&i) {
+                    Some(0.1)
+                } else {
+                    Some(open + noise)
+                };
+                n += b.step(eyes, j * 40_000_000 / per) as u32;
+            }
+            assert_eq!((n, b.count), (3, 3), "{per}");
+            assert_eq!(b.per_minute(), 3, "{per}");
         }
     }
 

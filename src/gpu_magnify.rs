@@ -418,10 +418,38 @@ fn smp(i: u32) -> f32 {
 }
 "#;
 
-/// Skin (YCrCb thresholds, as `magnify::skin_mask`): 1 or 0.
+/// Affine resampling of planes (z: plane), bilinear, edges clamped:
+/// output (x, y) is read at (k0 x + k1 y + k2, k3 x + k4 y + k5) (pixel
+/// centres at whole numbers). Head stabilisation; the identity copies.
+const WARP: &str = r#"
+@group(0) @binding(1) var<storage, read> src: array<f32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<f32>;
+@compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+    if (g.x >= p.w || g.y >= p.h) { return; }
+    let n = p.w * p.h;
+    let o = g.z * n;
+    let fx = f32(g.x);
+    let fy = f32(g.y);
+    let x = clamp(kw(0u) * fx + kw(1u) * fy + kw(2u), 0.0, f32(p.w - 1u));
+    let y = clamp(kw(3u) * fx + kw(4u) * fy + kw(5u), 0.0, f32(p.h - 1u));
+    let x0 = u32(floor(x));
+    let y0 = u32(floor(y));
+    let x1 = min(x0 + 1u, p.w - 1u);
+    let y1 = min(y0 + 1u, p.h - 1u);
+    let tx = x - f32(x0);
+    let ty = y - f32(y0);
+    let a = mix(src[o + y0 * p.w + x0], src[o + y0 * p.w + x1], tx);
+    let b = mix(src[o + y1 * p.w + x0], src[o + y1 * p.w + x1], tx);
+    dst[o + g.y * p.w + g.x] = mix(a, b, ty);
+}
+"#;
+
+/// Skin (YCrCb thresholds, as `magnify::skin_mask`): 1 or 0, × the face
+/// mask (all 1 unless the face tracker's skin is asked for).
 const SKIN: &str = r#"
 @group(0) @binding(1) var<storage, read> rgb: array<f32>;
 @group(0) @binding(2) var<storage, read_write> m: array<f32>;
+@group(0) @binding(3) var<storage, read> face: array<f32>;
 @compute @workgroup_size(16, 16) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     if (g.x >= p.w || g.y >= p.h) { return; }
     let n = p.w * p.h;
@@ -432,7 +460,7 @@ const SKIN: &str = r#"
     let y = 0.299 * r + 0.587 * gg + 0.114 * b;
     let cr = (r - y) * 0.713 + 128.0;
     let cb = (b - y) * 0.564 + 128.0;
-    m[i] = select(0.0, 1.0, cr > 135.0 && cr < 173.0 && cb > 77.0 && cb < 127.0 && y > 50.0);
+    m[i] = select(0.0, 1.0, cr > 135.0 && cr < 173.0 && cb > 77.0 && cb < 127.0 && y > 50.0) * face[i];
 }
 "#;
 
@@ -535,9 +563,10 @@ enum K {
     Cmix,
     Panel,
     Grid16,
+    Warp,
 }
 
-const KERNELS: [(K, &str); 16] = [
+const KERNELS: [(K, &str); 17] = [
     (K::Down, DOWN),
     (K::Up, UP),
     (K::Riesz, RIESZ),
@@ -554,6 +583,7 @@ const KERNELS: [(K, &str); 16] = [
     (K::Cmix, CMIX),
     (K::Panel, PANEL),
     (K::Grid16, GRID16),
+    (K::Warp, WARP),
 ];
 
 fn kernel_index(k: K) -> usize {
@@ -606,6 +636,9 @@ struct Graph {
     staging: wgpu::Buffer,
     w: usize,
     h: usize,
+    /// The face mask (w×h, multiplies the skin), made by the first colour
+    /// method; all 1 until set.
+    face: Option<usize>,
 }
 
 /// Gaussian weights, radius 3 sigma (as `magnify::blur`).
@@ -658,7 +691,7 @@ impl Graph {
             mapped_at_creation: false,
         });
         let staging = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 4, usage: wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-        Graph { gpu, pipes, bufs: Vec::new(), ops: Vec::new(), frame, first: true, input: 0, outputs: Vec::new(), staging, w, h }
+        Graph { gpu, pipes, bufs: Vec::new(), ops: Vec::new(), frame, first: true, input: 0, outputs: Vec::new(), staging, w, h, face: None }
     }
 
     /// A zeroed buffer of `n` floats.
@@ -924,7 +957,16 @@ fn colour_ops(g: &mut Graph, rgb: usize, band: &Band, fps: f64) -> (usize, usize
     let n = (w * h) as usize;
     let p = Params { w, h, ..Default::default() };
     let m0 = g.buf(n);
-    g.op(K::Skin, p, &[rgb, m0], 1);
+    let face = match g.face {
+        Some(f) => f,
+        None => {
+            let f = g.buf(n);
+            g.gpu.queue().write_buffer(&g.bufs[f], 0, &vec![1f32; n].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+            g.face = Some(f);
+            f
+        }
+    };
+    g.op(K::Skin, p, &[rgb, m0, face], 1);
     // Opening: erosion, then dilation, each along x and y.
     let mut m = m0;
     for (op, dir) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
@@ -1022,7 +1064,14 @@ pub struct Live {
     /// Size of one panel and of the whole grid.
     pub panel_size: (u32, u32),
     pub size: (u32, u32),
+    /// The two resampling ops (R, G, B and luma) of the head stabilisation
+    /// and their matrix now.
+    warps: [usize; 2],
+    warp: [f32; 6],
 }
+
+/// The identity of [`Live::set_warp`].
+pub const NO_WARP: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
 impl Live {
     /// The source's shape must stay the same (a new `Live` otherwise).
@@ -1038,6 +1087,15 @@ impl Live {
         (k[0], k[1]) = (step as f32, src.height as f32);
         let p = Params { w, h, sw: src.width, sh: src.kind as u32, a: 255.0 / src.max, b: if src.wide { 1.0 } else { 0.0 }, k };
         g.op(K::Raw, p, &[raw, rgb, luma], 1);
+        // Head stabilisation (identity unless set): resampled planes.
+        let (rgb2, luma2) = (g.buf(3 * n), g.buf(n));
+        let mut k = [0f32; 32];
+        k[..6].copy_from_slice(&NO_WARP);
+        let wp = Params { w, h, k, ..Default::default() };
+        g.op(K::Warp, wp, &[rgb, rgb2], 3);
+        g.op(K::Warp, wp, &[luma, luma2], 1);
+        let warps = [g.ops.len() - 2, g.ops.len() - 1];
+        let (rgb, luma) = (rgb2, luma2);
         let (panels, count) = panel_ops(&mut g, rgb, luma, methods, fps, original);
         let cols = grid_cols(count) as u32;
         let (gw, gh) = (w * cols, h * (count as u32).div_ceil(cols));
@@ -1047,7 +1105,7 @@ impl Live {
         k[0] = count as f32;
         let grid = g.make_op(K::Grid16, Params { w, h, sw: stride, sh: cols, a: 65535.0 / 255.0, k, ..Default::default() }, &[panels, out], 1);
         let grid = Op { groups: [gw.div_ceil(2).div_ceil(16), (3 * gh).div_ceil(16), 1], ..grid };
-        Live { g, raw, raw_bytes, out, grid, stride, gain: 1.0, panels: count, panel_size: (w, h), size: (gw, gh) }
+        Live { g, raw, raw_bytes, out, grid, stride, gain: 1.0, panels: count, panel_size: (w, h), size: (gw, gh), warps, warp: NO_WARP }
     }
 
     /// Magnification × the bands' own factors (the filters keep their state).
@@ -1063,6 +1121,38 @@ impl Live {
             q.write_buffer(&op.uniform, 0, &op.p.bytes());
         }
         self.gain = gain;
+    }
+
+    /// Head stabilisation: every panel pixel (x, y) is read from the
+    /// picture at (m0 x + m1 y + m2, m3 x + m4 y + m5), panel pixels.
+    pub fn set_warp(&mut self, m: [f32; 6]) {
+        if m == self.warp {
+            return;
+        }
+        let q = self.g.gpu.queue();
+        for &i in &self.warps {
+            let op = &mut self.g.ops[i];
+            op.p.k[..6].copy_from_slice(&m);
+            q.write_buffer(&op.uniform, 0, &op.p.bytes());
+        }
+        self.warp = m;
+    }
+
+    /// The face mask for the colour methods' skin (panel size, 0..1);
+    /// `None`: all 1 (the colour thresholds alone).
+    pub fn set_face(&mut self, mask: Option<&[f32]>) {
+        let Some(f) = self.g.face else { return };
+        let n = self.g.w * self.g.h;
+        let ones;
+        let m = match mask {
+            Some(m) if m.len() == n => m,
+            _ => {
+                ones = vec![1f32; n];
+                &ones
+            }
+        };
+        let bytes: Vec<u8> = m.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.g.gpu.queue().write_buffer(&self.g.bufs[f], 0, &bytes);
     }
 
     /// One picture: magnified into the output buffer (see [`Live::show`]).
@@ -1365,6 +1455,68 @@ mod tests {
         }
         assert!(moved > 20.0, "the colour change is magnified ({moved})");
         assert!(worst <= 2 && (sum as f64 / n as f64) < 0.1, "GPU vs CPU colour: max {worst}, mean {}", sum as f64 / n as f64);
+    }
+
+    /// Head stabilisation's resampling: a whole-pixel shift reads exactly
+    /// the shifted picture, edges clamped.
+    #[test]
+    fn gpu_live_warp_shifts() {
+        let Some(g) = gpu() else { return };
+        let (w, h) = (40usize, 30usize);
+        let data: Vec<u8> = (0..w * h).map(|i| ((i % w) * 5 + (i / w) * 3) as u8).collect();
+        let src = Source { width: w as u32, height: h as u32, kind: Kind::Gray, max: 255.0, wide: false, data: data.clone().into() };
+        let mut live = Live::new(g.clone(), &src, 1, &[Method::Linear(vec![Band { lo: 0.8, hi: 1.5, alpha: 0.0 }])], false, 25.0);
+        live.set_warp([1.0, 0.0, 3.0, 0.0, 1.0, -2.0]);
+        let out = live_run(&g, &mut live, &src);
+        for y in 0..h {
+            for x in 0..w {
+                let (sx, sy) = ((x + 3).min(w - 1), (y as i64 - 2).max(0) as usize);
+                let want = data[sy * w + sx] as f32 * 257.0;
+                assert!((out[y * w + x] as f32 - want).abs() <= 2.0, "({x}, {y}): {} vs {want}", out[y * w + x]);
+            }
+        }
+    }
+
+    /// The face mask limits the colour change: skin outside it is left
+    /// as it is, skin inside is magnified.
+    #[test]
+    fn gpu_live_face_mask() {
+        let Some(g) = gpu() else { return };
+        let (w, h) = (96usize, 64usize);
+        let blank = Source { width: w as u32, height: h as u32, kind: Kind::Rgb, max: 255.0, wide: false, data: vec![0u8; 3 * w * h].into() };
+        let mut live = Live::new(g.clone(), &blank, 1, &[Method::Colour(Band { lo: 0.8, hi: 1.5, alpha: 80.0 })], true, 25.0);
+        assert_eq!(live.size, (2 * w as u32, h as u32));
+        // The mask: the top half.
+        live.set_face(Some(&(0..w * h).map(|i| if i / w < h / 2 { 1.0 } else { 0.0 }).collect::<Vec<f32>>()));
+        let (mut inside, mut outside) = (0f32, 0f32);
+        for t in 0..75 {
+            // Skin everywhere, pulsing, with some texture.
+            let pulse = 4.0 * (2.0 * std::f32::consts::PI * 1.2 * t as f32 / 25.0).sin();
+            let mut raw = vec![0u8; 3 * w * h];
+            for i in 0..w * h {
+                let tex = 6.0 * ((i % w) as f32 * 0.4).sin();
+                for (c, v) in [200.0 + pulse, 150.0, 120.0].iter().enumerate() {
+                    raw[c * w * h + i] = (v + tex).round() as u8;
+                }
+            }
+            let src = Source { width: w as u32, height: h as u32, kind: Kind::Rgb, max: 255.0, wide: false, data: raw.into() };
+            let out = live_run(&g, &mut live, &src);
+            if t < 50 {
+                continue;
+            }
+            let gw = 2 * w;
+            for y in 0..h {
+                for x in 8..w - 8 {
+                    let d = (out[y * gw + w + x] as f32 - out[y * gw + x] as f32).abs() / 257.0;
+                    if y < h / 2 - 14 {
+                        inside = inside.max(d);
+                    } else if y > h / 2 + 14 {
+                        outside = outside.max(d);
+                    }
+                }
+            }
+        }
+        assert!(inside > 5.0 && outside < 0.01, "inside {inside}, outside {outside}");
     }
 
     #[test]

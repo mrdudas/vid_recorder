@@ -71,12 +71,13 @@ fn csv_info(csv: &Path) -> (Option<u64>, Option<f64>) {
     (Some(ts.len() as u64), span)
 }
 
-/// Delete a recording and its timestamp CSV.
+/// Delete a recording, its timestamp CSV and its face measures.
 pub fn delete(video: &Path) -> std::io::Result<()> {
     std::fs::remove_file(video)?;
-    let csv = video.with_extension("csv");
-    if csv.exists() {
-        std::fs::remove_file(csv)?;
+    for side in [video.with_extension("csv"), crate::face::log_path(video)] {
+        if side.exists() {
+            std::fs::remove_file(side)?;
+        }
     }
     Ok(())
 }
@@ -117,6 +118,9 @@ impl Default for ExportSettings {
 
 impl ExportSettings {
     fn output(&self, video: &Path) -> PathBuf {
+        if self.method == "face" {
+            return crate::face::log_path(video);
+        }
         let ext = match (self.method.as_str(), self.codec.as_str()) {
             ("archive", _) | (_, "ffv1") => "mkv",
             (_, "prores") => "mov",
@@ -129,7 +133,7 @@ impl ExportSettings {
 
     fn args(&self, video: &Path, output: &Path) -> Vec<String> {
         let mut a = vec!["export".into(), video.display().to_string(), output.display().to_string(), self.method.clone()];
-        if self.method != "archive" {
+        if self.method != "archive" && self.method != "face" {
             a.push(format!("codec={}", self.codec));
             if self.slow {
                 a.push("slow".into());
@@ -167,16 +171,22 @@ pub enum JobState {
 
 impl Job {
     pub fn start(video: &Path, settings: &ExportSettings) -> Result<Job, String> {
-        // Exported again: a new name next to the earlier ones (never overwritten).
+        // Exported again: a new name next to the earlier ones (never
+        // overwritten). Face measures: next to the recording, in place of
+        // the live ones (written aside, renamed when complete).
         let first = settings.output(video);
-        let output = std::iter::once(first.clone())
-            .chain((2..).map(|n| {
-                let stem = first.file_stem().unwrap_or_default().to_string_lossy();
-                let ext = first.extension().unwrap_or_default().to_string_lossy();
-                first.with_file_name(format!("{stem}_{n}.{ext}"))
-            }))
-            .find(|p| !p.exists())
-            .unwrap();
+        let output = if settings.method == "face" {
+            first
+        } else {
+            std::iter::once(first.clone())
+                .chain((2..).map(|n| {
+                    let stem = first.file_stem().unwrap_or_default().to_string_lossy();
+                    let ext = first.extension().unwrap_or_default().to_string_lossy();
+                    first.with_file_name(format!("{stem}_{n}.{ext}"))
+                }))
+                .find(|p| !p.exists())
+                .unwrap()
+        };
         std::fs::create_dir_all(output.parent().unwrap()).map_err(|e| e.to_string())?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mut child = crate::encoder::low_priority(&exe)
@@ -210,7 +220,7 @@ impl Job {
             }
             Ok(Some(_)) => {
                 // Leave no half-written file behind.
-                let _ = std::fs::remove_file(&self.output);
+                self.remove_partial();
                 JobState::Failed(self.last_line.lock().unwrap().clone())
             }
             Err(e) => JobState::Failed(e.to_string()),
@@ -220,8 +230,20 @@ impl Job {
     pub fn cancel(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.output);
-        let _ = std::fs::remove_file(self.output.with_extension("csv"));
+        self.remove_partial();
+    }
+
+    /// The unfinished output (face measures: only the part being written,
+    /// the earlier file stays).
+    fn remove_partial(&self) {
+        if self.settings.method == "face" {
+            let mut part = self.output.clone().into_os_string();
+            part.push(".part");
+            let _ = std::fs::remove_file(part);
+        } else {
+            let _ = std::fs::remove_file(&self.output);
+            let _ = std::fs::remove_file(self.output.with_extension("csv"));
+        }
     }
 }
 

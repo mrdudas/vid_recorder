@@ -265,10 +265,16 @@ fn record(args: &[String]) -> Result<bool, String> {
     let mut report = std::time::Instant::now();
     // No window: the look (automatics) follows the preview frames here.
     let lut = s.preview_lut.as_ref().and_then(|n| Some((n.clone(), std::sync::Arc::new(lut::Lut::load(&PathBuf::from("slog").join(n)).ok()?))));
+    // Face measures, if the scenario's view has them on.
+    let face_log = face::log_path(std::path::Path::new(&info.video));
+    let face = s.view.face.then(face::Worker::start);
     while seconds.is_none_or(|s| start.elapsed().as_secs_f64() < s) && !matches!(rx.try_recv(), Ok(())) && engine.is_recording() {
         if let Some(f) = engine.take_preview() {
             if let Some(src) = gpu_view::Source::from_frame(&f) {
-                engine.observe(&src, lut.clone());
+                let (table, _) = engine.observe(&src, lut.clone());
+                if let Some(w) = &face {
+                    w.offer(&src, &table, f.id, f.timestamp_ns, Some(&face_log));
+                }
                 if let Err(e) = engine.regulate(control::Measure::of(&src)) {
                     eprintln!("expozíció: {e}");
                 }
@@ -296,6 +302,12 @@ fn record(args: &[String]) -> Result<bool, String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     engine.finish_recording();
+    if let Some(w) = face {
+        let sh = w.shared.clone();
+        w.finish();
+        let sh = sh.lock().unwrap();
+        println!("face measures       {} ({} rows, {} skipped, {} blinks){}", face_log.display(), sh.log.as_ref().map_or(0, |l| l.1), sh.skipped, sh.blinks.count, sh.error.as_ref().map_or(String::new(), |e| format!(" · {e}")));
+    }
     let st = &info.stats;
     println!("video               {}", info.video);
     println!("written             {}", st.written.load(Relaxed));
@@ -378,6 +390,14 @@ fn face_test(args: &[String]) -> Result<bool, String> {
     );
     if let (Some(path), Some((w, h, mut rgb, face))) = (args.get(2), last) {
         if let Some(fc) = face {
+            // The colour magnification's face skin, tinted green.
+            let mask = face::skin_mask(&fc, w as usize, h as usize, 1.0);
+            for (i, &m) in mask.iter().enumerate() {
+                if m > 0.0 {
+                    let px = &mut rgb[i * 3..][..3];
+                    (px[0], px[1], px[2]) = (px[0] / 2, px[1] / 2 + 100, px[2] / 2);
+                }
+            }
             for (i, p) in fc.points.iter().enumerate() {
                 let c = if i >= 468 { [0, 255, 255] } else { [255, 220, 0] };
                 let (x, y) = (p[0].round() as i64, p[1].round() as i64);

@@ -27,6 +27,8 @@ pub const USAGE: &str = "\
                  linear        linear Eulerian motion, pulse + breath
                  broadband     linear Eulerian motion, no temporal filter
                  colour        colour change on skin, pulse (colour input)
+                 face          face, eye and mouth measures of every frame
+                               (CSV, columns as <recording>.face.csv)
                options:
                  band=pulse|breath|tremor|LO-HI[,..]  temporal band(s), Hz
                  alpha=N[,N..]  magnification (one, or one per band)
@@ -394,6 +396,9 @@ pub fn run(args: &[String]) -> Result<bool, String> {
     if methods == "archive" {
         return archive(input, output);
     }
+    if methods == "face" {
+        return face(input, output, &parse_options(rest)?);
+    }
     let mut o = parse_options(rest)?;
     let p = probe(input)?;
     if o.bayer.is_none() && p.gray {
@@ -599,6 +604,132 @@ pub fn run(args: &[String]) -> Result<bool, String> {
     Ok(ok && written > 0)
 }
 
+/// Face, eye and mouth measures of every frame (`face::Tracker`) into a
+/// CSV like the live one (`face::HEADER`), with the camera timestamps and
+/// frame ids of the recording's CSV. Raw grey / RGGB recordings go to the
+/// tracker as they are, with grey-world white balance and auto-levels
+/// (following at 0.5 Hz of recording time); colour (corrected)
+/// recordings are display pictures already. Written to `<output>.part`,
+/// renamed when complete.
+fn face(input: &str, output: &str, opts: &Options) -> Result<bool, String> {
+    use crate::gpu_view::{Kind, Source};
+    let p = probe(input)?;
+    let rggb = p.gray && p.tag.as_deref().is_some_and(|t| t.starts_with("BayerRG"));
+    let mut o = Options::default();
+    if p.gray && !rggb {
+        o.bayer = p.tag.as_deref().and_then(bayer_from_tag);
+    }
+    // Grey or RGGB mosaic as it is; anything else as RGB.
+    let raw = p.gray && o.bayer.is_none();
+    let fps = csv_fps(input).unwrap_or(p.fps);
+    // Camera timestamp and frame id of each frame, in order.
+    let skip = (opts.start * p.fps).round() as usize;
+    let stamps: Vec<(u64, u64)> = std::fs::read_to_string(Path::new(input).with_extension("csv"))
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let mut f = l.split(',');
+            Some((f.next()?.trim().parse().ok()?, f.next()?.trim().parse().ok()?))
+        })
+        .skip(skip)
+        .collect();
+    eprintln!(
+        "{input}: {}x{} @ {fps:.3} fps, {}, {} timestamps",
+        p.w,
+        p.h,
+        if rggb { "RGGB mosaic" } else if raw { "grey" } else { "colour" },
+        stamps.len()
+    );
+    let (w, h) = (p.w, p.h);
+    let ch = if raw { 1 } else { 3 };
+    let mut dec = spawn_decoder(input, &p, &o, opts.start, opts.dur, (w, h), !raw)?;
+    let mut src = dec[0].stdout.take().unwrap();
+    // Read and unpack on a thread of its own, while the tracker works.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(3);
+    let reader = std::thread::spawn(move || {
+        let mut buf = vec![0u8; w * h * ch * 2];
+        while src.read_exact(&mut buf).is_ok() {
+            let data = if ch == 1 {
+                buf.clone()
+            } else {
+                // Interleaved RGB -> planes.
+                let mut d = vec![0u8; buf.len()];
+                for (i, px) in buf.chunks_exact(6).enumerate() {
+                    for c in 0..3 {
+                        let j = 2 * (c * w * h + i);
+                        d[j..j + 2].copy_from_slice(&px[2 * c..2 * c + 2]);
+                    }
+                }
+                d
+            };
+            if tx.send(data).is_err() {
+                break;
+            }
+        }
+    });
+    let mut tracker = crate::face::Tracker::new(crate::gpu_view::Gpu::headless()?)?;
+    let view = crate::scenario::View { auto_white_balance: true, auto_levels: true, ..Default::default() };
+    let identity: Vec<f32> = (0..3).flat_map(|_| (0..crate::gpu_view::N1).map(|i| i as f32 / (crate::gpu_view::N1 - 1) as f32)).collect();
+    let (mut wb, mut levels) = ([1f32; 3], (0f32, 1f32));
+    let part = format!("{output}.part");
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&part).map_err(|e| format!("{part}: {e}"))?);
+    writeln!(file, "{}", crate::face::HEADER).map_err(|e| e.to_string())?;
+    let mut blinks = crate::face::Blinks::default();
+    let (t0, mut n, mut found) = (Instant::now(), 0usize, 0usize);
+    let mut last_ts = None;
+    for data in rx {
+        let (ts, id) = stamps.get(n).copied().unwrap_or((((skip + n) as f64 * 1e9 / fps) as u64, (skip + n) as u64));
+        let kind = if !raw { Kind::Rgb } else if rggb { Kind::Bayer } else { Kind::Gray };
+        let s = Source { width: w as u32, height: h as u32, kind, max: 65535.0, wide: true, data: std::borrow::Cow::Owned(data) };
+        let table = if raw {
+            // The automatics as in the live view, in recording time.
+            let dt = last_ts.map_or(1.0, |t: u64| (ts.saturating_sub(t) as f32 * 1e-9).min(1.0));
+            let a = if n == 0 { 1.0 } else { 1.0 - (-std::f32::consts::TAU * view.auto_rate * dt).exp() };
+            let (means, hist) = s.stats(Some(wb));
+            if let Some(m) = means {
+                let target = crate::gpu_view::wb_of(m);
+                (0..3).for_each(|c| wb[c] += a * (target[c] - wb[c]));
+            }
+            if let Some((lo, hi)) = crate::gpu_view::levels_of(&hist) {
+                levels = (levels.0 + a * (lo - levels.0), levels.1 + a * (hi - levels.1));
+            }
+            crate::gpu_view::table(&view, Some(levels), (kind != Kind::Gray).then_some(wb), false)
+        } else {
+            identity.clone()
+        };
+        last_ts = Some(ts);
+        let (f, _) = tracker.track(&s, &table)?;
+        blinks.step(f.as_ref().map(|f| (f.eyes[0] + f.eyes[1]) / 2.0), ts);
+        found += f.is_some() as usize;
+        writeln!(file, "{}", crate::face::row(ts, id, f.as_ref(), blinks.closed)).map_err(|e| format!("{part}: {e}"))?;
+        n += 1;
+        if n % (fps.round() as usize * 10).max(1) == 0 {
+            eprintln!("{:.0} s of video, {:.1} frames/s, face in {:.0}%", n as f64 / fps, n as f64 / t0.elapsed().as_secs_f64(), 100.0 * found as f64 / n as f64);
+        }
+    }
+    let _ = reader.join();
+    dec.iter_mut().for_each(|c| _ = c.wait());
+    file.flush().map_err(|e| format!("{part}: {e}"))?;
+    drop(file);
+    if n == 0 {
+        let _ = std::fs::remove_file(&part);
+        return Err("no frames decoded".into());
+    }
+    if !stamps.is_empty() && opts.dur.is_none() && stamps.len() != n {
+        eprintln!("warning: {n} frames, {} timestamps", stamps.len());
+    }
+    std::fs::rename(&part, output).map_err(|e| format!("{output}: {e}"))?;
+    eprintln!(
+        "{n} frames, face in {found} ({:.1}%), {} blinks -> {output} ({:.0} s, {:.1} frames/s)",
+        100.0 * found as f64 / n as f64,
+        blinks.count,
+        t0.elapsed().as_secs_f64(),
+        n as f64 / t0.elapsed().as_secs_f64()
+    );
+    Ok(true)
+}
+
 /// Magnification with the whole frame on the GPU (`gpu_magnify::Export`):
 /// the decoder's 16-bit RGB goes up, the finished grid comes back for the
 /// encoder; the GPU works while the next frame is read.
@@ -717,9 +848,11 @@ fn archive(input: &str, output: &str) -> Result<bool, String> {
     if a != b {
         return Err(format!("{output}: {b} frames, the recording has {a}"));
     }
-    let csv = Path::new(input).with_extension("csv");
-    if csv.exists() {
-        std::fs::copy(&csv, Path::new(output).with_extension("csv")).map_err(|e| format!("{}: {e}", csv.display()))?;
+    // The timestamps and the face measures go along.
+    for (from, to) in [(Path::new(input).with_extension("csv"), Path::new(output).with_extension("csv")), (crate::face::log_path(Path::new(input)), crate::face::log_path(Path::new(output)))] {
+        if from.exists() {
+            std::fs::copy(&from, to).map_err(|e| format!("{}: {e}", from.display()))?;
+        }
     }
     eprintln!("-> {output}: {b} frames, bit-exact ({:.0} s)", t0.elapsed().as_secs_f64());
     Ok(true)

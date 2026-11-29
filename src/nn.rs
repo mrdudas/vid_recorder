@@ -102,7 +102,8 @@ pub enum Act {
 #[derive(Clone, Debug)]
 pub enum Op {
     /// `w` is [O, KH, KW, I]; `wt` (weights) the same transposed to [KH, KW, I, O].
-    Conv { x: usize, y: usize, w: usize, b: usize, stride: usize, same: bool, act: Act },
+    /// `res`: a tensor added before the activation (a residual ADD folded in).
+    Conv { x: usize, y: usize, w: usize, b: usize, stride: usize, same: bool, act: Act, res: Option<usize> },
     /// `w` is [1, KH, KW, C].
     Depthwise { x: usize, y: usize, w: usize, b: usize, stride: usize, same: bool, act: Act },
     Add { a: usize, b: usize, y: usize, act: Act },
@@ -219,7 +220,7 @@ impl Model {
                     if oi(4, 4, 1) != 1 || oi(5, 4, 1) != 1 || oi(1, 4, 1) != oi(2, 4, 1) {
                         return Err("TFLite: nem kezelt konvolúció".into());
                     }
-                    Op::Conv { x: ins[0], y, w: ins[1], b: ins[2], stride: oi(1, 4, 1) as usize, same: oi(0, 1, 0) == 0, act: fused(3)? }
+                    Op::Conv { x: ins[0], y, w: ins[1], b: ins[2], stride: oi(1, 4, 1) as usize, same: oi(0, 1, 0) == 0, act: fused(3)?, res: None }
                 }
                 4 => {
                     if oi(5, 4, 1) != 1 || oi(6, 4, 1) != 1 || oi(1, 4, 1) != oi(2, 4, 1) || oi(3, 4, 1) != 1 {
@@ -307,10 +308,29 @@ impl Model {
             }
             i += 1;
         }
+        // A convolution whose only reader is the next ADD (the residual
+        // of a block): the sum and its activation in the convolution.
+        let mut i = 0;
+        while i + 1 < self.ops.len() {
+            if let (Op::Conv { y: cy, act: Act::None, res: None, .. }, Op::Add { a, b, y, act }) = (&self.ops[i], &self.ops[i + 1]) {
+                let (cy, a, b, y, act) = (*cy, *a, *b, *y, *act);
+                let readers = self.ops.iter().filter(|o| self.inputs(o).contains(&cy)).count();
+                let other = if a == cy { b } else { a };
+                if (a == cy) != (b == cy) && readers == 1 && !self.outputs.contains(&cy) && self.tensors[cy].alias.is_none() {
+                    if let Op::Conv { y: oy, act: oa, res, .. } = &mut self.ops[i] {
+                        (*oy, *oa, *res) = (y, act, Some(other));
+                    }
+                    self.ops.remove(i + 1);
+                    continue;
+                }
+            }
+            i += 1;
+        }
     }
 
     fn inputs(&self, o: &Op) -> Vec<usize> {
         let v = match o {
+            Op::Conv { x, res: Some(r), .. } => vec![*x, *r],
             Op::Conv { x, .. } | Op::Depthwise { x, .. } | Op::Act { x, .. } | Op::Logistic { x, .. } | Op::Pad { x, .. } | Op::MaxPool { x, .. } => vec![*x],
             Op::Add { a, b, .. } => vec![*a, *b],
             Op::Concat { xs, .. } => xs.clone(),
@@ -358,7 +378,7 @@ impl Model {
         };
         for op in &self.ops {
             let out = match op {
-                Op::Conv { x, y, w, b, stride, same, act: a } => {
+                Op::Conv { x, y, w, b, stride, same, act: a, res } => {
                     let [ih, iw, ic] = self.tensors[*x].hwc();
                     let [oh, ow, oc] = self.tensors[*y].hwc();
                     let ws = &self.tensors[*w].shape;
@@ -392,6 +412,9 @@ impl Model {
                             }
                         }
                     });
+                    if let Some(r) = res {
+                        out.iter_mut().zip(&v[self.root(*r)]).for_each(|(s, r)| *s += r);
+                    }
                     for (i, s) in out.iter_mut().enumerate() {
                         *s = act(*a, *s, i % oc, &v);
                     }
@@ -512,6 +535,12 @@ fn u(i: u32) -> u32 { return p.a[i / 4u][i % 4u]; }
 
 fn index(g: vec3<u32>, nw: vec3<u32>) -> u32 { return g.x + g.y * nw.x * 64u; }
 
+// The residual (18) at output element i, if any (convolutions).
+fn res(i: u32) -> f32 {
+    if (u(18) == 0xffffffffu) { return 0.0; }
+    return t[u(18) + i];
+}
+
 fn act(s: f32, c: u32) -> f32 {
     let a = u(15);
     if (a == 1u) { return max(s, 0.0); }
@@ -556,8 +585,8 @@ fn conv(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw
     let y0 = u(1) + (py * ow + px) * oc + o;
     for (var k = 0u; k < 4u; k++) {
         if (o + k < oc) {
-            t[y0 + k] = act(s0[k], o + k);
-            if (two) { t[y0 + oc + k] = act(s1[k], o + k); }
+            t[y0 + k] = act(s0[k] + res(y0 - u(1) + k), o + k);
+            if (two) { t[y0 + oc + k] = act(s1[k] + res(y0 - u(1) + oc + k), o + k); }
         }
     }
 }
@@ -567,11 +596,12 @@ fn conv(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw
 // thread sums 4 pixels × 4 channels. 17 is 64 × the number of tiles.
 fn store4(px: u32, npx: u32, o: u32, oc: u32, v: vec4<f32>) {
     if (px >= npx) { return; }
-    let base = u(1) + px * oc;
-    if (o < oc) { t[base + o] = act(v.x + wt[u(3) + o], o); }
-    if (o + 1u < oc) { t[base + o + 1u] = act(v.y + wt[u(3) + o + 1u], o + 1u); }
-    if (o + 2u < oc) { t[base + o + 2u] = act(v.z + wt[u(3) + o + 2u], o + 2u); }
-    if (o + 3u < oc) { t[base + o + 3u] = act(v.w + wt[u(3) + o + 3u], o + 3u); }
+    let e = px * oc;
+    let base = u(1) + e;
+    if (o < oc) { t[base + o] = act(v.x + wt[u(3) + o] + res(e + o), o); }
+    if (o + 1u < oc) { t[base + o + 1u] = act(v.y + wt[u(3) + o + 1u] + res(e + o + 1u), o + 1u); }
+    if (o + 2u < oc) { t[base + o + 2u] = act(v.z + wt[u(3) + o + 2u] + res(e + o + 2u), o + 2u); }
+    if (o + 3u < oc) { t[base + o + 3u] = act(v.w + wt[u(3) + o + 3u] + res(e + o + 3u), o + 3u); }
 }
 
 var<workgroup> xs: array<f32, 512>;
@@ -620,6 +650,45 @@ fn pointwise(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg
     store4(tp + lp + 1u, npx, to + lo, oc, a1);
     store4(tp + lp + 2u, npx, to + lo, oc, a2);
     store4(tp + lp + 3u, npx, to + lo, oc, a3);
+}
+
+// Deep, narrow convolutions (few outputs, many inputs each): a workgroup
+// per pixel and 4 output channels, its 64 threads share the KH × KW × I
+// sum and add their parts up in workgroup memory. 17 is 64 × the number
+// of workgroups.
+var<workgroup> red: array<vec4<f32>, 64>;
+
+@compute @workgroup_size(64)
+fn reduce(@builtin(local_invocation_index) li: u32, @builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
+    let gid = wg.x + wg.y * nw.x;
+    if (gid * 64u >= u(17)) { return; }
+    let oc = u(9); let ow = u(8); let ic = u(6); let iw = u(5); let ih = u(4);
+    let kh = u(10); let kw = u(11); let st = u(12);
+    let og = (oc + 3u) / 4u;
+    let o = (gid % og) * 4u; let pix = gid / og;
+    let px = pix % ow; let py = pix / ow;
+    var s = vec4<f32>(0.0);
+    let n = kh * kw * ic;
+    for (var j = li; j < n; j += 64u) {
+        let c = j % ic; let kk = j / ic;
+        let iy = i32(py * st + kk / kw) - i32(u(13));
+        let ix = i32(px * st + kk % kw) - i32(u(14));
+        if (iy >= 0 && iy < i32(ih) && ix >= 0 && ix < i32(iw)) {
+            let x = t[u(0) + (u32(iy) * iw + u32(ix)) * ic + c];
+            let k = u(2) + j * oc + o;
+            s += x * vec4<f32>(wt[k], wt[k + 1u], wt[k + 2u], wt[k + 3u]);
+        }
+    }
+    red[li] = s;
+    workgroupBarrier();
+    for (var h = 32u; h > 0u; h = h >> 1u) {
+        if (li < h) { red[li] += red[li + h]; }
+        workgroupBarrier();
+    }
+    if (li < 4u && o + li < oc) {
+        let e = pix * oc + o + li;
+        t[u(1) + e] = act(red[0][li] + wt[u(3) + o + li] + res(e), o + li);
+    }
 }
 
 @compute @workgroup_size(64)
@@ -706,8 +775,16 @@ fn copy(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw
 }
 "#;
 
-const ENTRIES: [&str; 9] = ["conv", "depthwise", "add", "activate", "logistic", "pad", "maxpool", "copy", "pointwise"];
+const ENTRIES: [&str; 10] = ["conv", "depthwise", "add", "activate", "logistic", "pad", "maxpool", "copy", "pointwise", "reduce"];
 const PARAM: u64 = 256;
+/// Convolutions summing at least this many products per output, in fewer
+/// workgroups than this, use `reduce`.
+/// Not with more workgroups of its own than `REDUCE_MAX` (measured on Intel
+/// RPL-P: [4 px, 64 ch, 512] 0.157 → 0.043 ms, [1, 1, 512] 0.143 → 0.010,
+/// but [64, 64, 512] with 1024 workgroups 0.20 → 0.55).
+const REDUCE_DEPTH: usize = 128;
+const REDUCE_GROUPS: usize = 64;
+const REDUCE_MAX: usize = 512;
 
 struct Dispatch {
     pipe: usize,
@@ -806,7 +883,7 @@ impl Net {
         for op in &m.ops {
             let mut p = [0u32; 24];
             match op {
-                Op::Conv { x, y, w, b, stride, same, act } | Op::Depthwise { x, y, w, b, stride, same, act } => {
+                Op::Conv { x, y, w, b, stride, same, act, .. } | Op::Depthwise { x, y, w, b, stride, same, act } => {
                     let [ih, iw, ic] = m.tensors[*x].hwc();
                     let [oh, ow, oc] = m.tensors[*y].hwc();
                     let ws = &m.tensors[*w].shape;
@@ -834,10 +911,23 @@ impl Net {
                         s,
                         (oh * ow * oc) as u32,
                     ]);
+                    p[18] = match op {
+                        Op::Conv { res: Some(r), .. } => a32(*r),
+                        _ => u32::MAX,
+                    };
+                    let pointwise = kh == 1 && kw == 1 && *stride == 1 && (ih, iw) == (oh, ow);
+                    // Workgroups of the usual kernel; too few for a long
+                    // sum each (the GPU idles, one thread adds up hundreds):
+                    // the sum shared by a workgroup (`reduce`).
+                    let groups = if pointwise { (oh * ow).div_ceil(32) * oc.div_ceil(32) } else { (oh * ow.div_ceil(2) * oc.div_ceil(4)).div_ceil(64) };
+                    let deep = kh * kw * ic >= REDUCE_DEPTH && groups < REDUCE_GROUPS && oh * ow * oc.div_ceil(4) <= REDUCE_MAX;
                     if !matches!(op, Op::Conv { .. }) {
                         push(1, p, &mut params);
-                    } else if kh == 1 && kw == 1 && *stride == 1 && (ih, iw) == (oh, ow) {
-                        p[17] = ((oh * ow).div_ceil(32) * oc.div_ceil(32) * 64) as u32;
+                    } else if deep {
+                        p[17] = (oh * ow * oc.div_ceil(4) * 64) as u32;
+                        push(9, p, &mut params);
+                    } else if pointwise {
+                        p[17] = (groups * 64) as u32;
                         push(8, p, &mut params);
                     } else {
                         p[17] = (oh * ow.div_ceil(2) * oc.div_ceil(4)) as u32;
@@ -995,6 +1085,54 @@ impl Net {
 
     /// Time of the dispatches of one kernel alone (ms per run, 20 runs).
     #[cfg(test)]
+    /// Probe: `reps` copies of the whole run in one submission; `one`:
+    /// every dispatch with a single workgroup (the fixed cost alone).
+    #[cfg(test)]
+    fn time_probe(&self, reps: usize, one: bool) -> f64 {
+        let (d, q) = (self.gpu.device(), self.gpu.queue());
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                for _ in 0..reps {
+                    for (k, ds) in self.dispatches.iter().enumerate() {
+                        pass.set_pipeline(&self.pipes[ds.pipe]);
+                        pass.set_bind_group(0, &self.bind, &[(k as u64 * PARAM) as u32]);
+                        if one { pass.dispatch_workgroups(1, 1, 1) } else { pass.dispatch_workgroups(ds.groups[0], ds.groups[1], 1) }
+                    }
+                }
+            }
+            let i = q.submit([enc.finish()]);
+            d.poll(wgpu::PollType::Wait { submission_index: Some(i), timeout: None }).unwrap();
+        }
+        t.elapsed().as_secs_f64() * 1000.0 / 20.0
+    }
+
+    /// Per dispatch: (index, full ms, one-workgroup ms), each repeated.
+    #[cfg(test)]
+    fn time_one_group(&self) -> Vec<(usize, f64, f64)> {
+        let (d, q) = (self.gpu.device(), self.gpu.queue());
+        let time = |k: usize, one: bool| {
+            let ds = &self.dispatches[k];
+            let t = std::time::Instant::now();
+            let mut enc = d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: None });
+                for _ in 0..100 {
+                    pass.set_pipeline(&self.pipes[ds.pipe]);
+                    pass.set_bind_group(0, &self.bind, &[(k as u64 * PARAM) as u32]);
+                    if one { pass.dispatch_workgroups(1, 1, 1) } else { pass.dispatch_workgroups(ds.groups[0], ds.groups[1], 1) }
+                }
+            }
+            let i = q.submit([enc.finish()]);
+            d.poll(wgpu::PollType::Wait { submission_index: Some(i), timeout: None }).unwrap();
+            t.elapsed().as_secs_f64() * 1000.0 / 100.0
+        };
+        (0..self.dispatches.len()).map(|k| (k, time(k, false), time(k, true))).collect()
+    }
+
+    #[cfg(test)]
     fn time_kernel(&self, pipe: usize) -> f64 {
         let (d, q) = (self.gpu.device(), self.gpu.queue());
         let t = std::time::Instant::now();
@@ -1133,6 +1271,16 @@ mod speed {
                 }
             }
             eprintln!("  üres: {:.2} ms", net.time_kernel(99));
+            if name == "archáló" {
+                let mut e = net.time_one_group();
+                eprintln!("  dispatchenként összesen {:.2} ms, egy munkacsoporttal {:.2} ms", e.iter().map(|x| x.1).sum::<f64>(), e.iter().map(|x| x.2).sum::<f64>());
+                e.sort_by(|a, b| b.1.total_cmp(&a.1));
+                for (k, full, one) in e.iter().take(15) {
+                    let ds = &net.dispatches[*k];
+                    eprintln!("    {:>3} {:<9} {:>6.3} ms (egy mcs. {:.3}) {:?} csoport {:?}", k, ENTRIES[ds.pipe], full, one, ds.shape, ds.groups);
+                }
+            }
+            eprintln!("  próba: 1× {:.2} ms, 2× {:.2} ms, 4× {:.2} ms, egy munkacsoport {:.2} ms", net.time_probe(1, false), net.time_probe(2, false), net.time_probe(4, false), net.time_probe(1, true));
             let mut each = net.time_each();
             each.sort_by(|a, b| b.0.total_cmp(&a.0));
             for (ms, pipe, [hw, oc, k]) in each.iter().take(12) {

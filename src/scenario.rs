@@ -123,6 +123,14 @@ pub struct View {
     /// Reduction: 1 full size, 2 half, 4 quarter.
     #[serde(default = "two")]
     pub live_scale: u32,
+    /// Colour magnification only on the face tracker's skin (the face
+    /// oval without eyes, brows and lips, × the colour thresholds).
+    #[serde(default)]
+    pub live_face_mask: bool,
+    /// Head stabilisation before the live magnification (from the face
+    /// tracker, slow drift and sway taken out).
+    #[serde(default)]
+    pub live_stabilise: bool,
     /// Focus aid (screen only): a sharpness meter at the focus point, with
     /// focus peaking (edges over `peaking_level`, 0..1 of the displayed
     /// brightness, in `peaking_colour`: index of `ui::PEAKING_COLOURS`)
@@ -193,6 +201,8 @@ impl Default for View {
             live_gain: 1.0,
             live_original: true,
             live_scale: 2,
+            live_face_mask: false,
+            live_stabilise: false,
             focus_assist: false,
             peaking: true,
             peaking_level: peaking_level(),
