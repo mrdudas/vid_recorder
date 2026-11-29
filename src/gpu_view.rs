@@ -488,6 +488,42 @@ fn p010(v: f32) -> u32 { return u32(round(clamp(v, 0.0, 1.0) * 1023.0)) << 6u; }
 }
 "#;
 
+/// Which GPU to ask for: `WGPU_POWER_PREF` (`low` / `high`) if set.
+/// Otherwise the integrated GPU on macOS: on the 2016 MacBook Pro with
+/// patched drivers (OpenCore Legacy Patcher, macOS 15) our Metal work on
+/// the AMD Radeon Pro 450 deadlocked its driver (graphics and copy rings
+/// waiting on each other, 2026-11-29): the whole Mac froze for minutes
+/// and the user was logged out. Elsewhere the faster GPU.
+pub fn power_preference() -> wgpu::PowerPreference {
+    wgpu::PowerPreference::from_env().unwrap_or(if cfg!(target_os = "macos") {
+        wgpu::PowerPreference::LowPower
+    } else {
+        wgpu::PowerPreference::HighPerformance
+    })
+}
+
+/// `gpu-info`: the GPUs and the one the program asks for. Submits no
+/// work (safe on a GPU whose driver hangs).
+pub fn info() -> Result<bool, String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    for a in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
+        let i = a.get_info();
+        println!("available: {} ({:?}, {:?})", i.name, i.device_type, i.backend);
+    }
+    let pref = power_preference();
+    let a = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: pref, ..Default::default() }))
+        .map_err(|e| format!("nincs GPU: {e}"))?;
+    println!("chosen ({pref:?}): {}", a.get_info().name);
+    Ok(true)
+}
+
+/// Window options with that GPU.
+pub fn wgpu_options() -> egui_wgpu::WgpuConfiguration {
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.power_preference = power_preference();
+    egui_wgpu::WgpuConfiguration { wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup), ..Default::default() }
+}
+
 /// Pipeline shared by all pictures.
 pub struct Gpu {
     device: wgpu::Device,
@@ -558,7 +594,7 @@ impl Gpu {
         GPU.get_or_init(|| {
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
             let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
+                power_preference: power_preference(),
                 ..Default::default()
             }))
             .map_err(|e| format!("nincs GPU: {e}"))?;
@@ -574,7 +610,7 @@ impl Gpu {
     pub fn separate() -> Result<Arc<Gpu>, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+            power_preference: power_preference(),
             ..Default::default()
         }))
         .map_err(|e| format!("nincs GPU: {e}"))?;

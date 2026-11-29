@@ -96,6 +96,7 @@ fn main() -> ExitCode {
         Some("face-test") => face_test(&args[1..]),
         Some("probe") => probe_camera(&args[1..]),
         Some("screenshots") => screenshots(&args[1..]),
+        Some("gpu-info") => gpu_view::info(),
         Some("limits") => limits(&args[1..]),
         Some("--version") => {
             println!("{}", env!("CARGO_PKG_VERSION"));
@@ -136,6 +137,7 @@ fn screenshots(args: &[String]) -> Result<bool, String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1440.0, 900.0]),
+        wgpu_options: gpu_view::wgpu_options(),
         ..Default::default()
     };
     eframe::run_native(
@@ -153,12 +155,19 @@ fn screenshots(args: &[String]) -> Result<bool, String> {
 fn gui() -> Result<bool, String> {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1200.0, 850.0]).with_maximized(true),
+        wgpu_options: gpu_view::wgpu_options(),
         ..Default::default()
     };
     eframe::run_native(
         "vid_recorder",
         options,
-        Box::new(|cc| Ok(Box::new(ui::App::new(Engine::new(), scenario_dir(), PathBuf::from("slog")).with_gpu(cc.wgpu_render_state.as_ref())))),
+        Box::new(|cc| {
+            if let Some(rs) = cc.wgpu_render_state.as_ref() {
+                let i = rs.adapter.get_info();
+                eprintln!("GPU (window): {} ({:?})", i.name, i.backend);
+            }
+            Ok(Box::new(ui::App::new(Engine::new(), scenario_dir(), PathBuf::from("slog")).with_gpu(cc.wgpu_render_state.as_ref())))
+        }),
     )
     .map_err(|e| e.to_string())?;
     Ok(true)
