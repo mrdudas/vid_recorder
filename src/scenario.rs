@@ -139,6 +139,12 @@ pub struct View {
     pub magnifier: bool,
     #[serde(default = "two")]
     pub magnifier_zoom: u32,
+    /// Face tracking (screen only): face oval, eyes, irises, lips drawn
+    /// on the live view; `face_points`: all 478 points instead of the outlines.
+    #[serde(default)]
+    pub face: bool,
+    #[serde(default)]
+    pub face_points: bool,
 }
 
 fn one() -> f32 {
@@ -193,6 +199,8 @@ impl Default for View {
             peaking_colour: 0,
             magnifier: true,
             magnifier_zoom: 2,
+            face: false,
+            face_points: false,
         }
     }
 }

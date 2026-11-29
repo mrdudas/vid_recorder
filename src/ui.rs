@@ -250,6 +250,8 @@ pub struct App {
     focus_at: (f32, f32),
     focus_side: u32,
     focus: crate::focus::Meter,
+    /// The face tracker's thread (started when first switched on).
+    face: Option<crate::face::Worker>,
     focus_key: String,
     /// Dark frame of a scenario (loaded once per name; `None`: has none).
     dark: Option<(String, Option<std::sync::Arc<Dark>>)>,
@@ -414,6 +416,7 @@ impl App {
             focus_at: (0.5, 0.5),
             focus_side: 256,
             focus: Default::default(),
+            face: None,
             focus_key: String::new(),
             dark: None,
             dark_capture: None,
@@ -701,6 +704,9 @@ impl App {
                 self.focus_key = key;
             }
             self.focus.add(v);
+        }
+        if view.face {
+            self.face.get_or_insert_with(crate::face::Worker::start).offer(&src, &table);
         }
         if self.scopes_on {
             if !self.scope_grade.as_ref().is_some_and(|g| g.same(&table, cube.as_ref())) {
@@ -1323,6 +1329,14 @@ impl App {
         painter.rect_filled(rect, 0.0, egui::Color32::from_gray(25));
         let pic_rect = egui::Rect::from_min_max(to_screen(img.min), to_screen(img.max));
         t.paint(&painter, pic_rect);
+        if view.face
+            && self.mag_panels <= 1
+            && let Some(w) = &self.face
+            && let Some(f) = w.shared.lock().unwrap().face.clone()
+            && (f.width, f.height) == self.frame_size
+        {
+            draw_face(&painter, pic_rect, &f, view.face_points);
+        }
         if aid {
             // The focus point: a click (or drag) on the picture.
             if (resp.is_pointer_button_down_on() || resp.clicked() || resp.secondary_clicked())
@@ -1594,6 +1608,54 @@ impl App {
         }
         card(ui, "Utófeldolgozás (GPU)", |ui| self.view_controls(ui));
         card(ui, "Fókuszsegéd", |ui| self.focus_controls(ui));
+        card(ui, "Arc, szem, száj", |ui| self.face_controls(ui));
+    }
+
+    /// Face tracking: on/off, what to draw, the measures.
+    fn face_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(s) = self.engine.scenario.as_mut() else { return };
+        let v = &mut s.view;
+        ui.checkbox(&mut v.face, "Bekapcsolva").on_hover_text(
+            "Archáló (MediaPipe Face Landmarker, 478 pont) a GPU-n, az élőkép képein (legfeljebb 25/s): arc körvonala, szemhéjak, írisz, ajkak. Csak a képernyőn, a felvételre nem kerül rá.",
+        );
+        if !v.face {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut v.face_points, false, "Körvonalak");
+            ui.radio_value(&mut v.face_points, true, "Minden pont");
+        });
+        let Some(w) = &self.face else { return };
+        let sh = w.shared.lock().unwrap();
+        if let Some(e) = &sh.error {
+            ui.colored_label(egui::Color32::from_rgb(230, 80, 60), e);
+            return;
+        }
+        match &sh.face {
+            Some(f) => {
+                egui::Grid::new("face_measures").num_columns(2).spacing([10.0, 2.0]).show(ui, |ui| {
+                    ui.label("Szem (j / b)").on_hover_text("Nyitottság: a szemhéjak távolsága a szem szélességéhez (nyitva kb. 0,25–0,35, csukva 0,1 alatt). Jobb és bal: az alany saját oldala.");
+                    ui.label(format!("{:.2} / {:.2}", f.eyes[0], f.eyes[1]));
+                    ui.end_row();
+                    ui.label("Száj").on_hover_text("Az ajkak belső távolsága a száj szélességéhez.");
+                    ui.label(format!("{:.2}", f.mouth));
+                    ui.end_row();
+                    ui.label("Fejdőlés");
+                    ui.label(format!("{:+.1}°", f.roll));
+                    ui.end_row();
+                    ui.label("Arc");
+                    ui.label(format!("{:.0} px · {:.0}%", f.roi.size / 1.5, f.score * 100.0));
+                    ui.end_row();
+                });
+            }
+            None => {
+                ui.weak("Nincs arc a képen.");
+            }
+        }
+        let t = sh.timing;
+        let det = t.detect.map_or(String::new(), |d| format!(" · arckereső {d:.0} ms"));
+        ui.small(format!("GPU: archáló {:.1} ms{det} · összesen {:.0} ms · {} kép, {} kihagyva", t.mesh, t.total, sh.done, sh.skipped))
+            .on_hover_text("Ha a követés lassabb az élőképnél, a közbülső képeket kihagyja. A felvételt nem érinti.");
     }
 
     /// Scenario picker and the settings window's cog.
@@ -4090,4 +4152,41 @@ fn show_pic(picture: &mut Option<gpu_view::Picture>, gpu: Option<&std::sync::Arc
     let p = picture.get_or_insert_with(|| gpu_view::Picture::new(gpu.clone(), &pic.src));
     p.upload(&pic.src);
     p.set_look(&pic.table, None);
+}
+
+/// The face mesh on the live view: outlines of the face, brows, eyes and
+/// lips and the irises, or every point.
+fn draw_face(p: &egui::Painter, pic: egui::Rect, f: &crate::face::Face, all: bool) {
+    use crate::face::*;
+    let at = |i: usize| pic.min + egui::vec2(f.points[i][0] / f.width as f32 * pic.width(), f.points[i][1] / f.height as f32 * pic.height());
+    if all {
+        for i in 0..f.points.len() {
+            let c = if i >= 468 { egui::Color32::from_rgb(0, 255, 160) } else { egui::Color32::from_rgba_unmultiplied(255, 220, 0, 200) };
+            p.circle_filled(at(i), 1.3, c);
+        }
+        return;
+    }
+    let line = |idx: &[usize], closed: bool, c: egui::Color32| {
+        let mut pts: Vec<egui::Pos2> = idx.iter().map(|&i| at(i)).collect();
+        if closed {
+            pts.push(pts[0]);
+        }
+        p.add(egui::Shape::line(pts, egui::Stroke::new(1.5, c)));
+    };
+    let face = egui::Color32::from_rgba_unmultiplied(255, 255, 255, 120);
+    let eye = egui::Color32::from_rgb(60, 220, 255);
+    let lips = egui::Color32::from_rgb(255, 90, 140);
+    line(&OVAL, true, face);
+    line(&RIGHT_BROW[..5], false, face);
+    line(&LEFT_BROW[..5], false, face);
+    line(&RIGHT_EYE, true, eye);
+    line(&LEFT_EYE, true, eye);
+    line(&LIPS_OUTER, true, lips);
+    line(&LIPS_INNER, true, lips);
+    for iris in [RIGHT_IRIS, LEFT_IRIS] {
+        let c = at(iris[0]);
+        let r = (1..5).map(|k| (at(iris[k]) - c).length()).sum::<f32>() / 4.0;
+        p.circle_stroke(c, r, egui::Stroke::new(1.5, egui::Color32::from_rgb(0, 255, 160)));
+        p.circle_filled(c, 1.5, egui::Color32::from_rgb(0, 255, 160));
+    }
 }

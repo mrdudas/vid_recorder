@@ -4,6 +4,7 @@ mod curve;
 mod encoder;
 mod engine;
 mod export;
+mod face;
 mod focus;
 mod frame;
 mod gpu_magnify;
@@ -18,6 +19,7 @@ mod dark;
 mod recordings;
 mod recorder;
 mod scenario;
+mod nn;
 mod scopes;
 mod u3v;
 mod ui;
@@ -49,6 +51,7 @@ usage:
                                walk through the GUI pages with the simulated
                                camera and save each page as PNG
   vid_recorder live-test <scenario|sim|u3v>
+  vid_recorder face-test <scenario|sim|u3v> [seconds] [picture.png]
                                record ~12 s while exposure, gain and frame
                                rate change on the streaming camera; reports
                                write times, brightness and frame continuity
@@ -90,6 +93,7 @@ fn main() -> ExitCode {
         Some("camera-test") => camera_test(&args[1..]),
         Some("record") => record(&args[1..]),
         Some("live-test") => live_test(&args[1..]),
+        Some("face-test") => face_test(&args[1..]),
         Some("probe") => probe_camera(&args[1..]),
         Some("screenshots") => screenshots(&args[1..]),
         Some("limits") => limits(&args[1..]),
@@ -307,6 +311,110 @@ fn record(args: &[String]) -> Result<bool, String> {
 /// Exposure, gain and frame rate written while the camera streams and
 /// records: how long each write takes, whether the picture follows, and
 /// whether any frame goes missing (frame IDs in the CSV).
+/// Face tracking on the live frames: how often the face is found, how
+/// long the steps take, eyes and mouth; optionally the last frame with the
+/// points drawn as a PNG.
+fn face_test(args: &[String]) -> Result<bool, String> {
+    let mut s = scenario_or_device(args.first().ok_or("usage: face-test <scenario|sim|u3v> [seconds] [picture.png]")?)?;
+    let secs: f64 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(10.0);
+    let mut engine = Engine::new();
+    for n in engine.apply_fit(&mut s)? {
+        eprintln!("fit: {n}");
+    }
+    let mut tracker = face::Tracker::new(gpu_view::Gpu::separate()?)?;
+    let t = std::time::Instant::now();
+    let (mut frames, mut found, mut detects) = (0, 0, 0);
+    let (mut sum, mut worst) = (face::Timing::default(), 0f32);
+    let mut last = None;
+    let mut second = 1.0;
+    while t.elapsed().as_secs_f64() < secs {
+        engine.poll();
+        let Some(f) = engine.take_preview() else {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        if let Some(src) = gpu_view::Source::from_frame(&f) {
+            let (table, _) = engine.observe(&src, None);
+            let (face, tm) = tracker.track(&src, &table)?;
+            frames += 1;
+            found += face.is_some() as u32;
+            if let Some(d) = tm.detect {
+                detects += 1;
+                sum.detect = Some(sum.detect.unwrap_or(0.0) + d);
+            }
+            (sum.prep, sum.mesh, sum.total) = (sum.prep + tm.prep, sum.mesh + tm.mesh, sum.total + tm.total);
+            worst = worst.max(tm.total);
+            if t.elapsed().as_secs_f64() >= second {
+                second += 1.0;
+                match &face {
+                    Some(fc) => println!(
+                        "{:4.1} s  arc {:.2}  szem J {:.2} B {:.2}  száj {:.2}  dőlés {:+.1}°  méret {:.0} px  {:.1} ms",
+                        t.elapsed().as_secs_f64(),
+                        fc.score,
+                        fc.eyes[0],
+                        fc.eyes[1],
+                        fc.mouth,
+                        fc.roll,
+                        fc.roi.size,
+                        tm.total
+                    ),
+                    None => println!("{:4.1} s  nincs arc  {:.1} ms", t.elapsed().as_secs_f64(), tm.total),
+                }
+            }
+            if args.get(2).is_some() {
+                last = Some((src.width, src.height, picture(&src, &table), face));
+            }
+        }
+        engine.recycle(f);
+    }
+    let n = frames.max(1) as f32;
+    println!(
+        "{frames} kép, arc {found} ({:.0}%), detektor {detects}×{:.1} ms; kivágás {:.1} ms, archáló {:.1} ms, összesen {:.1} ms (legrosszabb {worst:.1})",
+        found as f32 / n * 100.0,
+        sum.detect.unwrap_or(0.0) / detects.max(1) as f32,
+        sum.prep / n,
+        sum.mesh / n,
+        sum.total / n
+    );
+    if let (Some(path), Some((w, h, mut rgb, face))) = (args.get(2), last) {
+        if let Some(fc) = face {
+            for (i, p) in fc.points.iter().enumerate() {
+                let c = if i >= 468 { [0, 255, 255] } else { [255, 220, 0] };
+                let (x, y) = (p[0].round() as i64, p[1].round() as i64);
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1)] {
+                    let (x, y) = (x + dx, y + dy);
+                    if x >= 0 && y >= 0 && (x as u32) < w && (y as u32) < h {
+                        rgb[(y as usize * w as usize + x as usize) * 3..][..3].copy_from_slice(&c);
+                    }
+                }
+            }
+        }
+        let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?);
+        let mut enc = png::Encoder::new(file, w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.write_header().and_then(|mut wr| wr.write_image_data(&rgb)).map_err(|e| format!("{path}: {e}"))?;
+        println!("kép: {path}");
+    }
+    Ok(true)
+}
+
+/// 8-bit display colours of a picture (the 1D table only).
+fn picture(src: &gpu_view::Source, table: &[f32]) -> Vec<u8> {
+    let n = gpu_view::N1;
+    let (w, h) = (src.width as usize, src.height as usize);
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            let p = src.rgb(x.min(w - 2), y.min(h - 2));
+            for (c, v) in p.iter().enumerate() {
+                let v = table[c * n + (v.clamp(0.0, 1.0) * (n - 1) as f32) as usize];
+                out.push((v.clamp(0.0, 1.0) * 255.0) as u8);
+            }
+        }
+    }
+    out
+}
+
 fn live_test(args: &[String]) -> Result<bool, String> {
     let mut s = scenario_or_device(args.first().ok_or("usage: live-test <scenario|sim|u3v>")?)?;
     s.camera.auto_exposure = false;

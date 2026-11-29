@@ -569,6 +569,19 @@ impl Gpu {
         .clone()
     }
 
+    /// Another GPU device, not shared (the face tracker: its queue does
+    /// not hold up the recording's conversions).
+    pub fn separate() -> Result<Arc<Gpu>, String> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .map_err(|e| format!("nincs GPU: {e}"))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).map_err(|e| format!("GPU: {e}"))?;
+        Ok(Gpu::build(device, queue, wgpu::TextureFormat::Rgba8Unorm))
+    }
+
     pub fn device(&self) -> &wgpu::Device {
         &self.device
     }
