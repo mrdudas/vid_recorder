@@ -676,6 +676,7 @@ fn face(input: &str, output: &str, opts: &Options) -> Result<bool, String> {
     let mut file = std::io::BufWriter::new(std::fs::File::create(&part).map_err(|e| format!("{part}: {e}"))?);
     writeln!(file, "{}", crate::face::HEADER).map_err(|e| e.to_string())?;
     let mut blinks = crate::face::Blinks::default();
+    let mut pulse = crate::face::Pulse::default();
     let (t0, mut n, mut found) = (Instant::now(), 0usize, 0usize);
     let mut last_ts = None;
     for data in rx {
@@ -702,7 +703,9 @@ fn face(input: &str, output: &str, opts: &Options) -> Result<bool, String> {
         let (f, _) = tracker.track(&s, &table)?;
         blinks.step(f.as_ref().map(|f| (f.eyes[0] + f.eyes[1]) / 2.0), ts);
         found += f.is_some() as usize;
-        writeln!(file, "{}", crate::face::row(ts, id, f.as_ref(), blinks.closed)).map_err(|e| format!("{part}: {e}"))?;
+        let skin = f.as_ref().and_then(|f| crate::face::skin_mean(&s, f));
+        pulse.push(ts, skin);
+        writeln!(file, "{}", crate::face::row(ts, id, f.as_ref(), blinks.closed, skin, &pulse)).map_err(|e| format!("{part}: {e}"))?;
         n += 1;
         if n % (fps.round() as usize * 10).max(1) == 0 {
             eprintln!("{:.0} s of video, {:.1} frames/s, face in {:.0}%", n as f64 / fps, n as f64 / t0.elapsed().as_secs_f64(), 100.0 * found as f64 / n as f64);

@@ -231,6 +231,13 @@ impl Magnifier {
         self.state.lock().unwrap().status.clone()
     }
 
+    /// Panels, panel size and head stabilisation matrix of the picture
+    /// shown (`None`: none yet).
+    pub fn geometry(&self) -> Option<(usize, (u32, u32), [f32; 6])> {
+        let st = self.state.lock().unwrap();
+        st.live.as_ref().filter(|_| st.want.is_some() && st.produced > 0).map(|l| (l.3.panels, l.3.panel_size, l.3.warp()))
+    }
+
     /// Panels of the picture shown (0: none yet).
     pub fn panels(&self) -> usize {
         let st = self.state.lock().unwrap();

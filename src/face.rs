@@ -399,6 +399,157 @@ fn openness(p: &[[f32; 3]], top: usize, bottom: usize, a: usize, b: usize) -> f3
     dist(p, top, bottom) / dist(p, a, b).max(1e-3)
 }
 
+// ------------------------------------------------------------ pulse
+
+/// Mean linear colour (0..1) of the face's skin (`skin_mask`), about 96
+/// samples across the face (Bayer: 2×2 cells); saturated and black
+/// samples left out. `None` if too little skin shows.
+pub fn skin_mean(src: &Source, face: &Face) -> Option<[f32; 3]> {
+    let cell = if src.kind == Kind::Bayer { 2 } else { 1 };
+    let step = ((face.roi.size / 1.5 / 96.0 / cell as f32) as usize).max(1) * cell;
+    let (w, h) = (src.width as usize / step, src.height as usize / step);
+    let m = skin_mask(face, w, h, step as f32);
+    let (mut sum, mut n) = ([0f64; 3], 0usize);
+    for (i, _) in m.iter().enumerate().filter(|(_, v)| **v > 0.5) {
+        let c = src.rgb((i % w) * step, (i / w) * step);
+        if c.iter().all(|&v| v < 0.98) && c.iter().sum::<f32>() > 0.02 {
+            (0..3).for_each(|q| sum[q] += c[q] as f64);
+            n += 1;
+        }
+    }
+    (n >= 50).then(|| sum.map(|v| (v / n as f64) as f32))
+}
+
+/// Pulse from the skin colour (remote photoplethysmography): the last
+/// `PULSE_WINDOW` s of mean skin colours, resampled at `PULSE_FS`, the
+/// POS projection (Wang et al. 2017: per 1.6 s window the colours over
+/// their mean, `G - B` and `G + B - 2R` mixed by their spread, overlap-
+/// added), the strongest frequency in 42-210 per minute (Hann window,
+/// 0.25 bpm steps, parabolic peak). The quality is the share of the band's
+/// power around that peak (noise alone about 0.12).
+#[derive(Default)]
+pub struct Pulse {
+    samples: std::collections::VecDeque<(u64, [f32; 3])>,
+    /// Smoothed beats per minute (time constant 2 s), once there are
+    /// `PULSE_MIN` s.
+    pub bpm: Option<f32>,
+    pub quality: f32,
+    /// The colour shown so far (s).
+    pub span: f32,
+}
+
+const PULSE_WINDOW: f64 = 12.0;
+const PULSE_MIN: f64 = 6.0;
+const PULSE_FS: f64 = 20.0;
+/// The pulse is shown from this quality on.
+pub const PULSE_GOOD: f32 = 0.3;
+
+impl Pulse {
+    /// One frame's skin colour (`None`: no face). A gap of more than 1 s
+    /// starts afresh.
+    pub fn push(&mut self, ts: u64, rgb: Option<[f32; 3]>) {
+        if self.samples.back().is_some_and(|&(t, _)| ts.saturating_sub(t) > 1_000_000_000 || ts < t) {
+            *self = Pulse::default();
+        }
+        let Some(rgb) = rgb else { return };
+        if self.samples.back().is_some_and(|&(t, _)| ts == t) {
+            return;
+        }
+        self.samples.push_back((ts, rgb));
+        while self.samples.front().is_some_and(|&(t, _)| (ts - t) as f64 * 1e-9 > PULSE_WINDOW) {
+            self.samples.pop_front();
+        }
+        let first = self.samples.front().unwrap().0;
+        self.span = ((ts - first) as f64 * 1e-9) as f32;
+        if (self.span as f64) < PULSE_MIN {
+            return;
+        }
+        let Some((f, q)) = self.estimate() else { return };
+        let bpm = f * 60.0;
+        let prev = self.samples.get(self.samples.len().wrapping_sub(2)).map_or(ts, |s| s.0);
+        let k = 1.0 - (-((ts - prev) as f32 * 1e-9) / 2.0).exp();
+        self.bpm = Some(match self.bpm {
+            // A jump (another peak won): at once.
+            Some(b) if (b - bpm).abs() < 10.0 => b + k * (bpm - b),
+            _ => bpm,
+        });
+        self.quality = self.quality + k * (q - self.quality);
+    }
+
+    /// Peak frequency (Hz) and quality.
+    fn estimate(&self) -> Option<(f32, f32)> {
+        let t0 = self.samples.front()?.0;
+        let n = (self.span as f64 * PULSE_FS) as usize;
+        // Uniform resampling (linear).
+        let mut c = Vec::with_capacity(n);
+        let mut j = 0;
+        for i in 0..n {
+            let t = t0 + (i as f64 / PULSE_FS * 1e9) as u64;
+            while j + 2 < self.samples.len() && self.samples[j + 1].0 < t {
+                j += 1;
+            }
+            let ((ta, a), (tb, b)) = (self.samples[j], self.samples[j + 1]);
+            let u = ((t.saturating_sub(ta)) as f32 / (tb - ta).max(1) as f32).clamp(0.0, 1.0);
+            c.push([0, 1, 2].map(|q| a[q] + (b[q] - a[q]) * u));
+        }
+        // POS.
+        let l = (1.6 * PULSE_FS) as usize;
+        let mut hsum = vec![0f32; n];
+        for s in 0..=n.saturating_sub(l) {
+            let win = &c[s..s + l];
+            let mu = [0, 1, 2].map(|q| win.iter().map(|v| v[q]).sum::<f32>() / l as f32);
+            if mu.iter().any(|&m| m <= 0.0) {
+                return None;
+            }
+            let s1: Vec<f32> = win.iter().map(|v| v[1] / mu[1] - v[2] / mu[2]).collect();
+            let s2: Vec<f32> = win.iter().map(|v| v[1] / mu[1] + v[2] / mu[2] - 2.0 * v[0] / mu[0]).collect();
+            let sd = |x: &[f32]| {
+                let m = x.iter().sum::<f32>() / x.len() as f32;
+                (x.iter().map(|v| (v - m) * (v - m)).sum::<f32>() / x.len() as f32).sqrt()
+            };
+            let a = sd(&s1) / sd(&s2).max(1e-9);
+            let hw: Vec<f32> = s1.iter().zip(&s2).map(|(x, y)| x + a * y).collect();
+            let m = hw.iter().sum::<f32>() / l as f32;
+            for (k, v) in hw.iter().enumerate() {
+                hsum[s + k] += v - m;
+            }
+        }
+        // Spectrum in the band.
+        let m = hsum.iter().sum::<f32>() / n as f32;
+        let x: Vec<f32> = hsum.iter().enumerate().map(|(i, v)| (v - m) * (0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (n - 1) as f32).cos())).collect();
+        let freqs: Vec<f32> = (0..).map(|i| (42.0 + 0.25 * i as f32) / 60.0).take_while(|f| *f <= 3.5).collect();
+        let power: Vec<f32> = freqs
+            .iter()
+            .map(|f| {
+                let w = std::f32::consts::TAU * f / PULSE_FS as f32;
+                let (mut re, mut im) = (0f32, 0f32);
+                for (i, v) in x.iter().enumerate() {
+                    let (si, co) = (w * i as f32).sin_cos();
+                    re += v * co;
+                    im += v * si;
+                }
+                re * re + im * im
+            })
+            .collect();
+        let total: f32 = power.iter().sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let k = (0..power.len()).max_by(|&a, &b| power[a].total_cmp(&power[b]))?;
+        // Parabolic refinement.
+        let off = if k > 0 && k + 1 < power.len() {
+            let (a, b, c) = (power[k - 1], power[k], power[k + 1]);
+            let d = a - 2.0 * b + c;
+            if d < 0.0 { 0.5 * (a - c) / d } else { 0.0 }
+        } else {
+            0.0
+        };
+        let f = freqs[k] + off * 0.25 / 60.0;
+        let near: f32 = freqs.iter().zip(&power).filter(|(g, _)| (*g - f).abs() <= 1.0 / self.span).map(|(_, p)| p).sum();
+        Some((f, near / total))
+    }
+}
+
 // ------------------------------------------------------------ worker
 
 /// Blinks from the mean eye openness: closed below 55% of the open level
@@ -483,6 +634,7 @@ pub struct Shared {
     pub done: u64,
     pub skipped: u64,
     pub blinks: Blinks,
+    pub pulse: Pulse,
     /// The measures file being written and its rows so far.
     pub log: Option<(std::path::PathBuf, u64)>,
 }
@@ -503,7 +655,7 @@ pub fn log_path(video: &std::path::Path) -> std::path::PathBuf {
 }
 
 /// Columns of the measures file.
-pub const HEADER: &str = "timestamp,frameID,face,eye_right,eye_left,mouth,roll,yaw,pitch,x,y,size,blink";
+pub const HEADER: &str = "timestamp,frameID,face,eye_right,eye_left,mouth,roll,yaw,pitch,x,y,size,blink,skin_r,skin_g,skin_b,bpm,pulse_q";
 
 /// The tracker in a thread of its own, on a GPU device of its own.
 pub struct Worker {
@@ -541,15 +693,16 @@ impl Worker {
     }
 }
 
-/// One row of the measures file: camera timestamp and frame id, the face.
-pub fn row(ts: u64, id: u64, face: Option<&Face>, closed: bool) -> String {
-    match face {
-        Some(f) => format!(
-            "{},{},{:.3},{:.4},{:.4},{:.4},{:.2},{:.1},{:.1},{:.1},{:.1},{:.1},{}",
-            ts, id, f.score, f.eyes[0], f.eyes[1], f.mouth, f.roll, f.yaw, f.pitch, f.roi.cx, f.roi.cy, f.roi.size / 1.5, closed as u8
-        ),
-        None => format!("{ts},{id},0,,,,,,,,,,"),
-    }
+/// One row of the measures file: camera timestamp and frame id, the face,
+/// its mean skin colour (linear) and the pulse so far.
+pub fn row(ts: u64, id: u64, face: Option<&Face>, closed: bool, skin: Option<[f32; 3]>, pulse: &Pulse) -> String {
+    let Some(f) = face else { return format!("{ts},{id},0,,,,,,,,,,,,,,,") };
+    let skin = skin.map_or(",,".to_string(), |c| format!("{:.5},{:.5},{:.5}", c[0], c[1], c[2]));
+    let bpm = pulse.bpm.map_or(",".to_string(), |b| format!("{b:.1},{:.2}", pulse.quality));
+    format!(
+        "{},{},{:.3},{:.4},{:.4},{:.4},{:.2},{:.1},{:.1},{:.1},{:.1},{:.1},{},{skin},{bpm}",
+        ts, id, f.score, f.eyes[0], f.eyes[1], f.mouth, f.roll, f.yaw, f.pitch, f.roi.cx, f.roi.cy, f.roi.size / 1.5, closed as u8
+    )
 }
 
 fn run(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>) {
@@ -597,8 +750,10 @@ fn run(rx: Receiver<Job>, shared: Arc<Mutex<Shared>>) {
         match r {
             Ok((face, timing)) => {
                 s.blinks.step(face.as_ref().map(|f| (f.eyes[0] + f.eyes[1]) / 2.0), job.ts);
+                let skin = face.as_ref().and_then(|f| skin_mean(src, f));
+                s.pulse.push(job.ts, skin);
                 if let Some((_, w)) = file.as_mut() {
-                    let line = row(job.ts, job.id, face.as_ref(), s.blinks.closed);
+                    let line = row(job.ts, job.id, face.as_ref(), s.blinks.closed, skin, &s.pulse);
                     // Flushed at once: the file is complete whenever the
                     // recording stops (25 short lines a second).
                     match writeln!(w, "{line}").and_then(|()| w.flush()) {
@@ -741,6 +896,36 @@ mod tests {
             }
             assert_eq!((n, b.count), (3, 3), "{per}");
             assert_eq!(b.per_minute(), 3, "{per}");
+        }
+    }
+
+    /// 72 per minute in the skin colour (mostly green, 0.3% of the level),
+    /// noise 3 times as large, slow lighting drift, frames at irregular
+    /// times around 25/s: 72 ± 2, good quality; noise alone: poor.
+    #[test]
+    fn pulse_from_skin_colour() {
+        let mut rng = 12345u64;
+        let mut rand = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 33) as f32 / (1u64 << 31) as f32 - 0.5
+        };
+        for (amp, want_good) in [(0.003f32, true), (0.0, false)] {
+            let mut p = Pulse::default();
+            let mut t = 0u64;
+            while t < 20_000_000_000 {
+                let s = t as f32 * 1e-9;
+                let beat = amp * (std::f32::consts::TAU * 1.2 * s).sin();
+                let light = 1.0 + 0.05 * (0.1 * s).sin();
+                let c = [0.5 * (1.0 + 0.3 * beat), 0.4 * (1.0 + beat), 0.3 * (1.0 + 0.6 * beat)].map(|v| v * light * (1.0 + 0.006 * rand()));
+                p.push(t, Some(c));
+                t += (40e6 + rand() * 16e6) as u64;
+            }
+            let bpm = p.bpm.unwrap();
+            if want_good {
+                assert!((bpm - 72.0).abs() < 2.0 && p.quality > PULSE_GOOD, "{bpm} {}", p.quality);
+            } else {
+                assert!(p.quality < PULSE_GOOD, "{bpm} {}", p.quality);
+            }
         }
     }
 

@@ -154,7 +154,7 @@ fn screenshots(args: &[String]) -> Result<bool, String> {
 
 fn gui() -> Result<bool, String> {
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1200.0, 850.0]).with_maximized(true),
+        viewport: eframe::egui::ViewportBuilder::default().with_app_id("vid_recorder").with_inner_size([1200.0, 850.0]).with_maximized(true),
         wgpu_options: gpu_view::wgpu_options(),
         ..Default::default()
     };

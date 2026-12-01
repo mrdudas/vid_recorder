@@ -1108,6 +1108,12 @@ impl Live {
         Live { g, raw, raw_bytes, out, grid, stride, gain: 1.0, panels: count, panel_size: (w, h), size: (gw, gh), warps, warp: NO_WARP }
     }
 
+    /// The head stabilisation's matrix now: an output pixel reads the
+    /// panel picture at `(k0 x + k1 y + k2, k3 x + k4 y + k5)`.
+    pub fn warp(&self) -> [f32; 6] {
+        self.warp
+    }
+
     /// Magnification × the bands' own factors (the filters keep their state).
     pub fn set_gain(&mut self, gain: f32) {
         if gain == self.gain || gain <= 0.0 {

@@ -245,6 +245,8 @@ pub struct App {
     /// Panels of the magnified picture shown (more than one: a grid, shown
     /// without the sensor canvas).
     mag_panels: usize,
+    /// Panels, panel size and stabilisation of the magnified picture shown.
+    mag_geom: Option<(usize, (u32, u32), [f32; 6])>,
     /// Focus aid: the point (0..1 of the picture), the measured square
     /// [picture pixels], the sharpness record and what it belongs to.
     focus_at: (f32, f32),
@@ -413,6 +415,7 @@ impl App {
             mag: None,
             mag_on: false,
             mag_panels: 0,
+            mag_geom: None,
             focus_at: (0.5, 0.5),
             focus_side: 256,
             focus: Default::default(),
@@ -766,6 +769,7 @@ impl App {
         methods.extend(colour);
         if methods.is_empty() {
             self.mag_panels = 0;
+            self.mag_geom = None;
             if self.mag_on {
                 self.engine.set_tap(None);
                 self.mag_on = false;
@@ -790,6 +794,7 @@ impl App {
             self.mag_on = true;
         }
         self.mag_panels = m.panels();
+        self.mag_geom = m.geometry();
         self.picture.as_mut().is_some_and(|p| m.show(p))
     }
 
@@ -1359,6 +1364,15 @@ impl App {
         {
             draw_face(&painter, pic_rect, &f, view.face_points);
         }
+        if (view.face || face_mask(&view))
+            && let Some(w) = &self.face
+        {
+            let sh = w.shared.lock().unwrap();
+            if let Some(f) = sh.face.clone().filter(|f| (f.width, f.height) == self.frame_size) {
+                let geom = self.mag_geom.filter(|g| g.0 > 0 && self.mag_panels > 0);
+                draw_pulse(&painter, pic_rect, &f, &sh.pulse, geom);
+            }
+        }
         if aid {
             // The focus point: a click (or drag) on the picture.
             if (resp.is_pointer_button_down_on() || resp.clicked() || resp.secondary_clicked())
@@ -1664,6 +1678,14 @@ impl App {
                     ui.end_row();
                     ui.label("Pislogás").on_hover_text("Csukott a szem, ha a két szem átlagos nyitottsága a nyitott szint 55%-a alá esik, újra nyitott 75% fölött. A nyitott szint lassan követi a szemet. Az élőkép képeiből (legfeljebb 25/s), így a nagyon rövid pislogás kimaradhat.");
                     ui.label(format!("{}{} · {}/perc", sh.blinks.count, if sh.blinks.closed { " · csukva" } else { "" }, sh.blinks.per_minute()));
+                    ui.end_row();
+                    ui.label("Pulzus").on_hover_text("Az arc bőrének színéből (POS-módszer): a bőr átlagszíne az utolsó 12 s-ban, a legerősebb frekvencia 42–210/perc között. A minőség a sáv teljesítményének a csúcs körüli része (csak zaj: kb. 12%); 30% alatt bizonytalan. Mozdulatlan fej és egyenletes fény kell hozzá.");
+                    let p = &sh.pulse;
+                    ui.label(match p.bpm {
+                        Some(b) if p.quality >= crate::face::PULSE_GOOD => format!("{b:.0}/perc · {:.0}%", p.quality * 100.0),
+                        _ if p.span < 6.0 => format!("mérés… {:.0}/6 s", p.span),
+                        _ => format!("bizonytalan ({:.0}%)", p.quality * 100.0),
+                    });
                     ui.end_row();
                     ui.label("Fejdőlés");
                     ui.label(format!("{:+.1}°", f.roll));
@@ -4225,6 +4247,45 @@ fn stabilise(v: &View) -> bool {
 
 /// The face mesh on the live view: outlines of the face, brows, eyes and
 /// lips and the irises, or every point.
+/// The pulse on the forehead (point 151), on every panel of a magnified
+/// grid (moved like the picture by the head stabilisation).
+fn draw_pulse(p: &egui::Painter, pic: egui::Rect, f: &crate::face::Face, pulse: &crate::face::Pulse, grid: Option<(usize, (u32, u32), [f32; 6])>) {
+    let text = match pulse.bpm {
+        Some(b) if pulse.quality >= crate::face::PULSE_GOOD => format!("♥ {b:.0}"),
+        _ if pulse.span < 6.0 => "♥ …".to_string(),
+        _ => "♥ ?".to_string(),
+    };
+    let (w, h) = (f.width as f32, f.height as f32);
+    let (fx, fy) = (f.points[151][0], f.points[151][1]);
+    let mut at: Vec<(egui::Pos2, f32)> = Vec::new();
+    match grid {
+        None => at.push((pic.min + egui::vec2(fx / w * pic.width(), fy / h * pic.height()), pic.width() / w)),
+        Some((n, (pw, ph), k)) => {
+            let cols = gpu_magnify::grid_cols(n);
+            let rows = n.div_ceil(cols);
+            let cell = egui::vec2(pic.width() / cols as f32, pic.height() / rows as f32);
+            // Panel pixels; the output pixel that reads the forehead.
+            let (sx, sy) = (fx / w * pw as f32 - k[2], fy / h * ph as f32 - k[5]);
+            let det = k[0] * k[4] - k[1] * k[3];
+            if det.abs() < 1e-6 {
+                return;
+            }
+            let (ox, oy) = ((k[4] * sx - k[1] * sy) / det, (k[0] * sy - k[3] * sx) / det);
+            for i in 0..n {
+                let o = pic.min + egui::vec2((i % cols) as f32 * cell.x, (i / cols) as f32 * cell.y);
+                at.push((o + egui::vec2(ox / pw as f32 * cell.x, oy / ph as f32 * cell.y), cell.x / w));
+            }
+        }
+    }
+    for (pos, scale) in at {
+        let size = (f.roi.size / 1.5 * scale * 0.16).clamp(12.0, 48.0);
+        let galley = p.layout_no_wrap(text.clone(), egui::FontId::proportional(size), egui::Color32::from_rgb(255, 90, 100));
+        let r = egui::Rect::from_center_size(pos, galley.size()).expand(size * 0.2);
+        p.rect_filled(r, size * 0.3, egui::Color32::from_black_alpha(150));
+        p.galley(r.min + egui::vec2(size * 0.2, size * 0.2), galley, egui::Color32::WHITE);
+    }
+}
+
 fn draw_face(p: &egui::Painter, pic: egui::Rect, f: &crate::face::Face, all: bool) {
     use crate::face::*;
     let at = |i: usize| pic.min + egui::vec2(f.points[i][0] / f.width as f32 * pic.width(), f.points[i][1] / f.height as f32 * pic.height());
