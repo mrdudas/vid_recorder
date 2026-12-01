@@ -10,3 +10,6 @@
 /darks
 /active_scenario.txt
 /tags.txt
+
+# Secrets (service.sh: Claude Code token); never versioned.
+/.env
